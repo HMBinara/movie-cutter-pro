@@ -38,7 +38,8 @@ def apply_styles(root):
     s.configure("Tool.TButton", padding=(8, 2), font=(F, 9))          # compact toolbar (Design tab tracks)
     # Design tab
     s.configure("Field.TLabel", background=PANEL, foreground=MUTED, font=(F, 9))          # small field captions
-    s.configure("SelHead.TLabel", background=PANEL, foreground=ACCENT_HOVER, font=(F, 10, "bold"))
+    s.configure("Group.TLabel", background=PANEL, foreground="#a9a9bb", font=(F, 8, "bold"))  # section headers
+    s.configure("SelHead.TLabel", background=PANEL, foreground=ACCENT_HOVER, font=(F, 11, "bold"))
     s.configure("Bar.TLabel", background=BG, foreground=MUTED, font=(F, 9))               # preview toolbar text
     s.configure("Time.TLabel", background=BG, foreground=TEXT, font=("Consolas", 10))
     s.configure("Horizontal.TScale", troughcolor=PANEL2, background=ACCENT, bordercolor=BG,

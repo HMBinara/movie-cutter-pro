@@ -9,8 +9,9 @@ import tkinter.font as tkfont
 from ..config import BG, PANEL, PANEL2, BORDER, TEXT, MUTED
 from ..design import video_window
 
-ROW_H, HEAD_H, LABEL_W, PAD = 30, 22, 140, 14
-BAR_PAD = 4                                   # gap between a clip bar and its row edges
+ROW_H, HEAD_H, LABEL_W, PAD = 32, 22, 140, 14
+BAR_PAD = 5                                   # gap between a clip bar and its row edges
+LANE_SEL = "#20202c"                          # selected row background (accent stripe on its left edge)
 KIND_COLOR = {"video": "#3a4a5c", "image": "#1f7a8c", "text": "#6a4fd6"}
 KIND_ICON = {"video": "▶", "image": "▣", "text": "T"}
 PLAYHEAD = "#ff4d5e"
@@ -137,21 +138,20 @@ class TrackTimeline(tk.Canvas):
         color = KIND_COLOR.get(kind, "#6d5efc")
         # track lane
         if selected:
-            self.create_rectangle(0, top, w, top + ROW_H, fill="#22223a", outline="")
+            self.create_rectangle(0, top, w, top + ROW_H, fill=LANE_SEL, outline="")
+            self.create_rectangle(0, top, 3, top + ROW_H, fill=_lighter(color, 0.35), outline="")
         self.create_line(LABEL_W, top + ROW_H - 0.5, w, top + ROW_H - 0.5, fill=PANEL)
         # label column: icon badge + name
         cy = top + ROW_H / 2
         self._rrect(8, cy - 8, 24, cy + 8, 4, fill=color, outline="")
         self.create_text(16, cy, text=KIND_ICON.get(kind, "•"), fill="white", font=self._small)
         self.create_text(32, cy, text=self._fit(label, self._font, LABEL_W - 40), anchor="w",
-                         fill=TEXT if (row and selected) else (MUTED if not row else "#c9c9d4"), font=self._font)
+                         fill=TEXT if selected else "#b4b4c4", font=self._font)
         # clip bar
         x0, x1 = self.t2x(s), max(self.t2x(e), self.t2x(s) + 10)
         y0, y1 = top + BAR_PAD, top + ROW_H - BAR_PAD
-        self._rrect(x0, y0, x1, y1, 5, fill=color, outline="white" if selected else _lighter(color, 0.15),
-                    width=2 if selected else 1)
-        if x1 - x0 > 16:
-            self.create_line(x0 + 4, y0 + 2, x1 - 4, y0 + 2, fill=_lighter(color, 0.3))    # subtle top highlight
+        self._rrect(x0, y0, x1, y1, 6, fill=color, outline="white" if selected else color,
+                    width=2 if selected else 1)                                   # flat bars, outline only when selected
         dur = mmss(e - s)
         room = x1 - x0 - 16
         if room > self._small.measure(dur) + 40:
@@ -194,8 +194,6 @@ class TrackTimeline(tk.Canvas):
         self.create_rectangle(0, oy, w, oy + HEAD_H, fill=PANEL2, outline="", tags="ruler")
         self.create_line(0, oy + HEAD_H - 0.5, w, oy + HEAD_H - 0.5, fill=BORDER, tags="ruler")
         self.create_rectangle(0, oy, LABEL_W - 1, oy + HEAD_H - 1, fill=PANEL, outline="", tags="ruler")
-        self.create_text(10, oy + HEAD_H / 2, text="TRACK", anchor="w", fill=MUTED,
-                         font=("Segoe UI", 7, "bold"), tags="ruler")
         px_per_s = self._bar_w() / self.T
         step = next((s for s in TICK_STEPS if s * px_per_s >= 70), TICK_STEPS[-1])
         minor = step / 5 if step * px_per_s >= 50 else step

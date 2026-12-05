@@ -1,6 +1,6 @@
 import os, tempfile, unittest
 from app.design import (Design, Layer, resolve, build_graph, active_at, video_box, video_window, drag_scale,
-                        anchor_pct, CANVASES)
+                        anchor_pct, center_snap, CANVASES)
 
 
 class DesignTests(unittest.TestCase):
@@ -103,6 +103,15 @@ class DesignTests(unittest.TestCase):
         self.assertAlmostEqual((1080 - 300) * x / 100, 100)
         self.assertEqual(anchor_pct(1080, 1080, 540, 50, from_start=False, corner=True), 50)   # full width: keep %
         self.assertEqual(anchor_pct(1080, 1080, 540, 50, from_start=True), 100)                # w edge: right stays
+
+    def test_center_snap(self):
+        # 200 px wide item on 1080: den = 880; X=50 puts it at left 440 (centre 540)
+        self.assertEqual(center_snap(440, 200, 1080, 880, 50, 51), (50, True))         # 4.4 px off -> snaps
+        self.assertEqual(center_snap(440, 200, 1080, 880, 50, 60), (60, False))        # 88 px off -> free
+        self.assertEqual(center_snap(0, 200, 1080, 880, 0, 49)[0], 50)                 # from the left edge
+        self.assertEqual(center_snap(0, 1080, 1080, 0, 50, 50), (50, False))           # full width: no room
+        # padded text box (pad 14) around a 172 px line: box centre == line centre, still X = 50
+        self.assertAlmostEqual(center_snap((1080 - 172) * 0.30 - 14, 200, 1080, 1080 - 172, 30, 49)[0], 50)
 
     def test_video_track_window(self):
         d = Design()

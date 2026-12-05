@@ -6,7 +6,7 @@ from dataclasses import replace
 
 from ..config import BG, PANEL, PANEL2, BORDER, MUTED, ACCENT_HOVER
 from ..design import (CANVASES, FONTS, VIDEO_FITS, HANDLES, Layer, Design, render_preview, resolve, active_at,
-                      image_size, video_box, drag_scale, anchor_pct)
+                      image_size, video_box, drag_scale, anchor_pct, center_snap)
 from .widgets import ScrollFrame, px
 from .tracks import TrackTimeline, mmss
 
@@ -19,20 +19,7 @@ else:
                      "sw": "bottom_left_corner", "e": "sb_h_double_arrow", "w": "sb_h_double_arrow",
                      "n": "sb_v_double_arrow", "s": "sb_v_double_arrow"}
 CORNERS = ("nw", "ne", "se", "sw")
-
-
-def _pct(v):
-    return f"{v:.1f}".rstrip("0").rstrip(".")
-
-
-def fnum(var, default, lo=None, hi=None):
-    try:
-        v = float(var.get())
-    except Exception:
-        return default
-    if lo is not None: v = max(lo, v)
-    if hi is not None: v = min(hi, v)
-    return v
+GUIDE = "#22d3ee"                             # centre snap guide lines on the preview
 
 
 def _dprop(name):
@@ -69,31 +56,27 @@ class DesignTab(ttk.Frame):
         self._pv_job, self._pv_busy, self._pv_again = None, False, False
         self._pv_img, self._pv_n = None, 0
         self._ghost, self._pdrag = None, None
+        self._guides = (False, False)          # (vertical centre line, horizontal centre line) while dragging
         self._fonts = {}
         self._tmp = tempfile.mkdtemp(prefix="mcp_ui_")
 
         self.enabled = tk.BooleanVar(value=False)
         self.canvas_var = tk.StringVar()
-        self.vsize, self.vpos, self.bgc = tk.StringVar(value="100"), tk.StringVar(value="50"), tk.StringVar(value="black")
-        self.vposx = tk.StringVar(value="50")
-        self.vw, self.vh, self.vfit = tk.StringVar(value="0"), tk.StringVar(value="0"), tk.StringVar(value="fill")
-        self.vstart, self.vend = tk.StringVar(value="0"), tk.StringVar(value="0")
-        self.l_height = tk.StringVar()
+        # position / size are set on the preview (drag, 8 handles, arrow keys) and start / end on the track
+        # bars; both write straight into the Design / Layer, so they have no entry boxes here
+        self.bgc, self.vfit = tk.StringVar(value="black"), tk.StringVar(value="fill")
         self.l_name, self.l_path = tk.StringVar(), tk.StringVar()
-        self.l_x, self.l_y, self.l_size = tk.StringVar(), tk.StringVar(), tk.StringVar()
-        self.l_start, self.l_end = tk.StringVar(), tk.StringVar()
         self.l_color, self.l_font = tk.StringVar(), tk.StringVar()
         self.l_box, self.l_boxcolor = tk.StringVar(), tk.StringVar()
-        self.ov_part, self.ov_value, self.pv_part = tk.StringVar(), tk.StringVar(), tk.StringVar()
+        self.pv_part = tk.StringVar()
         self.time_var = tk.DoubleVar(value=0.0)
 
         self._build()
         self._load_settings()
         self.reload_layers()
-        for v in (self.enabled, self.canvas_var, self.vsize, self.vpos, self.vposx, self.bgc,
-                  self.vw, self.vh, self.vfit, self.vstart, self.vend):
+        for v in (self.enabled, self.canvas_var, self.bgc, self.vfit):
             v.trace_add("write", self._settings_changed)
-        for v in (self.l_name, self.l_path, self.l_x, self.l_y, self.l_size, self.l_height, self.l_start, self.l_end,
+        for v in (self.l_name, self.l_path,
                   self.l_color, self.l_font, self.l_box, self.l_boxcolor):
             v.trace_add("write", self._layer_changed)
 
@@ -103,14 +86,14 @@ class DesignTab(ttk.Frame):
 
     # ================= layout =================
     def _build(self):
-        left = ScrollFrame(self, bg=PANEL, width=px(self, 380), padding=(18, 4, 18, 18))
+        left = ScrollFrame(self, bg=PANEL, width=px(self, 360), padding=(20, 6, 20, 24))
         left.pack(side="left", fill="y")
         b = left.body
 
         def sec(text, first=False):
             if not first:                                       # thin divider between groups
-                tk.Frame(b, bg=BORDER, height=1).pack(fill="x", pady=(16, 0))
-            ttk.Label(b, text=text, style="Section.TLabel").pack(anchor="w", pady=(12, 8))
+                tk.Frame(b, bg=BORDER, height=1).pack(fill="x", pady=(20, 0))
+            ttk.Label(b, text=text, style="Group.TLabel").pack(anchor="w", pady=(16, 10))
 
         def grid(parent):
             """4-column form: caption | field | caption | field  (fields stretch)."""
@@ -120,95 +103,57 @@ class DesignTab(ttk.Frame):
 
         def field(g, r, label, w, label2=None, w2=None):
             """One form row; returns its widgets (so a row can be hidden). Without label2/w2 the field spans."""
-            items = [ttk.Label(g, text=label, style="Panel.TLabel"), w]
-            items[0].grid(row=r, column=0, sticky="w", pady=3, padx=(0, 10))
+            items = [ttk.Label(g, text=label, style="Field.TLabel"), w]
+            items[0].grid(row=r, column=0, sticky="w", pady=4, padx=(0, 12))
             if w2 is None:
-                w.grid(row=r, column=1, columnspan=3, sticky="ew", pady=3)
+                w.grid(row=r, column=1, columnspan=3, sticky="ew", pady=4)
             else:
                 l2 = ttk.Label(g, text=label2, style="Field.TLabel")
-                w.grid(row=r, column=1, sticky="ew", pady=3)
-                l2.grid(row=r, column=2, sticky="e", pady=3, padx=(8, 6))
-                w2.grid(row=r, column=3, sticky="ew", pady=3)
+                w.grid(row=r, column=1, sticky="ew", pady=4)
+                l2.grid(row=r, column=2, sticky="e", pady=4, padx=(10, 8))
+                w2.grid(row=r, column=3, sticky="ew", pady=4)
                 items += [l2, w2]
             return items
 
         # --- output ---
         sec("OUTPUT DESIGN", first=True)
         ttk.Checkbutton(b, text="Use this design when cutting", variable=self.enabled,
-                        style="Panel.TCheckbutton").pack(anchor="w", pady=(0, 6))
+                        style="Panel.TCheckbutton").pack(anchor="w", pady=(0, 8))
         g = grid(b)
         field(g, 0, "Canvas", ttk.Combobox(g, textvariable=self.canvas_var, values=list(CANVASES), state="readonly"))
-        field(g, 1, "Video size %", ttk.Entry(g, textvariable=self.vsize, width=6),
-              "fit", ttk.Combobox(g, textvariable=self.vfit, values=VIDEO_FITS, state="readonly", width=7))
-        field(g, 2, "Video  W %", ttk.Entry(g, textvariable=self.vw, width=6),
-              "H %", ttk.Entry(g, textvariable=self.vh, width=6))
-        field(g, 3, "Video  X %", ttk.Entry(g, textvariable=self.vposx, width=6),
-              "Y %", ttk.Entry(g, textvariable=self.vpos, width=6))
-        field(g, 4, "Video  start", ttk.Entry(g, textvariable=self.vstart, width=6),
-              "end", ttk.Entry(g, textvariable=self.vend, width=6))
-        field(g, 5, "Background", ttk.Entry(g, textvariable=self.bgc))
-        ttk.Label(g, text="W / H 0 = auto (size %, keep aspect). Drag the video's edges in the preview to stretch. "
-                          "Start / end = the part of each part that is exported (Video track bar).",
-                  style="Field.TLabel", wraplength=px(self, 335)).grid(row=6, column=0, columnspan=4, sticky="w",
-                                                                         pady=(0, 4))
+        field(g, 1, "Video fit", ttk.Combobox(g, textvariable=self.vfit, values=VIDEO_FITS, state="readonly"))
+        field(g, 2, "Background", ttk.Entry(g, textvariable=self.bgc))
 
         # --- selected layer ---
         sec("SELECTED LAYER")
         self.sel_lbl = ttk.Label(b, text="", style="SelHead.TLabel")
-        self.sel_lbl.pack(anchor="w", pady=(0, 6))
+        self.sel_lbl.pack(anchor="w", pady=(0, 8))
         p = grid(b)
         field(p, 0, "Name", ttk.Entry(p, textvariable=self.l_name))
         self.kind_box = ttk.Frame(p, style="Panel.TFrame")
-        self.kind_box.grid(row=1, column=0, columnspan=4, sticky="ew", pady=(4, 6))
+        self.kind_box.grid(row=1, column=0, columnspan=4, sticky="ew", pady=(6, 6))
 
         self.text_frame = ttk.Frame(self.kind_box, style="Panel.TFrame")
-        ttk.Label(self.text_frame, text="Text   ·  {part}  {part02}  {total}", style="Field.TLabel").pack(anchor="w")
+        ttk.Label(self.text_frame, text="Text  ·  {part}  {part02}  {total}", style="Field.TLabel").pack(anchor="w")
         self.l_text = tk.Text(self.text_frame, height=3, wrap="word", bg=PANEL2, fg="#e8e8ef", insertbackground="#e8e8ef",
                               relief="flat", highlightthickness=1, highlightbackground=BORDER,
                               highlightcolor=ACCENT_HOVER, font=("Segoe UI", 10), padx=6, pady=5)
-        self.l_text.pack(fill="x", pady=(3, 0))
+        self.l_text.pack(fill="x", pady=(4, 0))
         self.l_text.bind("<KeyRelease>", self._layer_changed)
 
         self.image_frame = ttk.Frame(self.kind_box, style="Panel.TFrame")
-        ttk.Label(self.image_frame, text="Image file  ·  PNG with transparency works best",
-                  style="Field.TLabel").pack(anchor="w")
-        r2 = ttk.Frame(self.image_frame, style="Panel.TFrame"); r2.pack(fill="x", pady=(3, 0))
+        ttk.Label(self.image_frame, text="Image file  ·  PNG", style="Field.TLabel").pack(anchor="w")
+        r2 = ttk.Frame(self.image_frame, style="Panel.TFrame"); r2.pack(fill="x", pady=(4, 0))
         ttk.Entry(r2, textvariable=self.l_path).pack(side="left", fill="x", expand=True)
         ttk.Button(r2, text="Browse", style="Chip.TButton", command=lambda: self.browse(self.l_path)).pack(side="left", padx=(6, 0))
 
-        field(p, 2, "Position  X %", ttk.Entry(p, textvariable=self.l_x, width=6),
-              "Y %", ttk.Entry(p, textvariable=self.l_y, width=6))
-        size_row = field(p, 3, "Size", ttk.Entry(p, textvariable=self.l_size, width=6),
-                         "H %", ttk.Entry(p, textvariable=self.l_height, width=6))
-        self.size_lbl, self.height_items = size_row[0], size_row[2:]       # H % = image only (0 = keep aspect)
-        field(p, 4, "Time  start", ttk.Entry(p, textvariable=self.l_start, width=6),
-              "end", ttk.Entry(p, textvariable=self.l_end, width=6))
-        ttk.Label(p, text="Seconds inside each part. End 0 = until the part ends.",
-                  style="Field.TLabel", wraplength=px(self, 335)).grid(row=5, column=0, columnspan=4, sticky="w", pady=(0, 4))
         self.text_only = [
-            field(p, 6, "Colour", ttk.Entry(p, textvariable=self.l_color, width=8),
+            field(p, 2, "Colour", ttk.Entry(p, textvariable=self.l_color, width=8),
                   "Font", ttk.Combobox(p, textvariable=self.l_font, values=FONTS, state="readonly", width=10)),
-            field(p, 7, "Box", ttk.Combobox(p, textvariable=self.l_box, values=["none", "filled", "outline"],
+            field(p, 3, "Box", ttk.Combobox(p, textvariable=self.l_box, values=["none", "filled", "outline"],
                                             state="readonly", width=8),
                   "colour", ttk.Entry(p, textvariable=self.l_boxcolor, width=10)),
         ]
-
-        # --- per-part override ---
-        sec("DIFFERENT FOR ONE PART")
-        ttk.Label(b, text="Own text (or image) for one part. NONE hides the layer there;  \\n = new line.",
-                  style="Field.TLabel", wraplength=px(self, 335)).pack(anchor="w", pady=(0, 6))
-        row = ttk.Frame(b, style="Panel.TFrame"); row.pack(fill="x")
-        self.ov_combo = ttk.Combobox(row, textvariable=self.ov_part, state="readonly", width=8)
-        self.ov_combo.pack(side="left")
-        self.ov_combo.bind("<<ComboboxSelected>>", self._ov_part_changed)
-        ttk.Entry(row, textvariable=self.ov_value).pack(side="left", fill="x", expand=True, padx=(8, 0))
-        row = ttk.Frame(b, style="Panel.TFrame"); row.pack(fill="x", pady=(6, 0))
-        ttk.Button(row, text="Set", style="Chip.TButton", command=self.ov_set).pack(side="left")
-        ttk.Button(row, text="Clear", style="Chip.TButton", command=self.ov_clear).pack(side="left", padx=4)
-        ttk.Button(row, text="Browse image…", style="Chip.TButton",
-                   command=lambda: self.browse(self.ov_value)).pack(side="left")
-        self.ov_info = ttk.Label(b, text="", style="Field.TLabel", wraplength=px(self, 335))
-        self.ov_info.pack(anchor="w", pady=(6, 0))
 
         # --- template ---
         sec("TEMPLATE")
@@ -227,8 +172,8 @@ class DesignTab(ttk.Frame):
         tracks = tk.Frame(split, bg=BORDER, padx=1, pady=1)               # 1px border around the editor
         split.add(monitor, weight=1)
         split.add(tracks, weight=0)
-        bar = ttk.Frame(tracks, style="Panel.TFrame", padding=(10, 4)); bar.pack(fill="x")
-        ttk.Label(bar, text="TRACKS", style="Section.TLabel").pack(side="left", padx=(0, 10))
+        bar = ttk.Frame(tracks, style="Panel.TFrame", padding=(12, 6)); bar.pack(fill="x")
+        ttk.Label(bar, text="TRACKS", style="Group.TLabel").pack(side="left", padx=(0, 12))
         for item in (("+ Text", lambda: self.add_layer("text")), ("+ Image", lambda: self.add_layer("image")), None,
                      ("Copy", self.copy_layer), ("Delete", self.del_layer), None,
                      ("▲", lambda: self.move(-1)), ("▼", lambda: self.move(1))):
@@ -237,8 +182,6 @@ class DesignTab(ttk.Frame):
                 continue
             ttk.Button(bar, text=item[0], width=max(3, len(item[0]) + 1), style="Tool.TButton",
                        command=item[1]).pack(side="left", padx=(0, 3))
-        ttk.Label(bar, text="Row order = drawing order. Drag bar to move, drag edges to trim (Video too).",
-                  style="Muted.TLabel").pack(side="left", padx=(10, 0))
         tbody = tk.Frame(tracks, bg=BG); tbody.pack(fill="both", expand=True)
         self.tl = TrackTimeline(tbody, self, height=130)
         tl_sb = ttk.Scrollbar(tbody, orient="vertical", command=self.tl.yview)
@@ -247,7 +190,7 @@ class DesignTab(ttk.Frame):
         self.tl.pack(side="left", fill="both", expand=True)
 
         # transport (ONE slim row under the monitor): part picker, refresh, scrubber, time readout
-        scrub = ttk.Frame(monitor); scrub.pack(side="bottom", fill="x", pady=(6, 6))
+        scrub = ttk.Frame(monitor); scrub.pack(side="bottom", fill="x", pady=(8, 6))
         ttk.Label(scrub, text="Part", style="Bar.TLabel").pack(side="left")
         self.pv_combo = ttk.Combobox(scrub, textvariable=self.pv_part, state="readonly", width=8)
         self.pv_combo.pack(side="left", padx=(6, 4))
@@ -256,9 +199,8 @@ class DesignTab(ttk.Frame):
                    command=lambda: self.schedule_preview(0)).pack(side="left")
         self.time_lbl = ttk.Label(scrub, text="0:00 / 0:00", style="Time.TLabel", width=11, anchor="e")
         self.time_lbl.pack(side="right")
-        ttk.Label(scrub, text="Time in part", style="Bar.TLabel").pack(side="left", padx=(14, 0))
         self.scale = ttk.Scale(scrub, from_=0, to=60, variable=self.time_var, command=self._scrub_cmd)
-        self.scale.pack(side="left", fill="x", expand=True, padx=10)
+        self.scale.pack(side="left", fill="x", expand=True, padx=(14, 10))
 
         # the monitor: takes ALL remaining height; status + hints float inside its corners
         self.pv_area = tk.Frame(monitor, bg=PANEL, highlightthickness=1, highlightbackground=BORDER)
@@ -270,11 +212,11 @@ class DesignTab(ttk.Frame):
         self.pv.create_text(150, 150, text="Preview appears here", fill="#8b8b9a", tags="msg")
         corner = dict(bg=PANEL, fg=MUTED, font=("Segoe UI", 9))
         self.canvas_lbl = tk.Label(self.pv_area, text="", **corner)
-        self.canvas_lbl.place(x=8, y=6)
+        self.canvas_lbl.place(x=10, y=8)
         self.pv_status = tk.Label(self.pv_area, text="", wraplength=px(self, 420), justify="right", **corner)
-        self.pv_status.place(relx=1.0, x=-8, y=6, anchor="ne")
-        tk.Label(self.pv_area, text="Drag = move  ·  corner = resize  ·  edge = stretch  ·  arrows = nudge (Shift ×5)  ·  "
-                                    "subtitles not shown here", **corner).place(x=8, rely=1.0, y=-4, anchor="sw")
+        self.pv_status.place(relx=1.0, x=-10, y=8, anchor="ne")
+        tk.Label(self.pv_area, text="Drag  ·  handles resize  ·  arrows nudge  ·  no subtitles in preview",
+                 **corner).place(x=10, rely=1.0, y=-6, anchor="sw")
         self.pv.bind("<Button-1>", self._pv_down)
         self.pv.bind("<B1-Motion>", self._pv_move)
         self.pv.bind("<ButtonRelease-1>", self._pv_up)
@@ -317,15 +259,13 @@ class DesignTab(ttk.Frame):
         T = self.part_duration()
         self.scale.config(to=T)
         self.set_time(min(self.cur_time or 0, T))
-        self._ov_part_changed()
 
     def on_show(self):
         n = max(1, len(self.app.parts))
         vals = [f"Part {i + 1}" for i in range(n)]
-        for combo, var in ((self.ov_combo, self.ov_part), (self.pv_combo, self.pv_part)):
-            combo.config(values=vals)
-            if var.get() not in vals:
-                var.set(vals[0])
+        self.pv_combo.config(values=vals)
+        if self.pv_part.get() not in vals:
+            self.pv_part.set(vals[0])
         T = self.part_duration()
         self.scale.config(to=T)
         if not self._time_init or self.cur_time > T:
@@ -341,10 +281,7 @@ class DesignTab(ttk.Frame):
         d = self.design
         self._loading = True
         self.enabled.set(d.enabled); self.canvas_var.set(d.canvas)
-        self.vsize.set(f"{d.video_size:g}"); self.vpos.set(f"{d.video_y:g}"); self.bgc.set(d.bg)
-        self.vposx.set(f"{d.video_x:g}")
-        self.vw.set(f"{d.video_w:g}"); self.vh.set(f"{d.video_h:g}"); self.vfit.set(d.video_fit)
-        self.vstart.set(f"{d.video_start:g}"); self.vend.set(f"{d.video_end:g}")
+        self.bgc.set(d.bg); self.vfit.set(d.video_fit)
         self._loading = False
         self._show_canvas()
 
@@ -358,13 +295,7 @@ class DesignTab(ttk.Frame):
         d = self.design
         d.enabled = self.enabled.get()
         d.canvas = self.canvas_var.get() or d.canvas
-        d.video_size = fnum(self.vsize, d.video_size, 10, 100)
-        d.video_y = fnum(self.vpos, d.video_y, 0, 100)
-        d.video_x = fnum(self.vposx, d.video_x, 0, 100)
-        vw, vh = fnum(self.vw, d.video_w, 0, 100), fnum(self.vh, d.video_h, 0, 100)
-        d.video_w, d.video_h = (0.0 if vw < 1 else max(5.0, vw)), (0.0 if vh < 1 else max(5.0, vh))
         d.video_fit = self.vfit.get() if self.vfit.get() in VIDEO_FITS else "fill"
-        d.video_start, d.video_end = fnum(self.vstart, d.video_start, 0, 100000), fnum(self.vend, d.video_end, 0, 100000)
         d.bg = self.bgc.get().strip() or "black"
         self._show_canvas()
         self._calc_max_dim()
@@ -392,7 +323,7 @@ class DesignTab(ttk.Frame):
     def select_video(self):
         """The video box becomes the target (click it in the preview or the Video row in the tracks)."""
         self.video_on = True
-        self.sel_lbl.config(text="\u25b6  Video  \u00b7  size / W / H / X / Y / start / end are in OUTPUT DESIGN")
+        self.sel_lbl.config(text="\u25b6  Video")
         self.tl.redraw()
         self.draw_overlay()
 
@@ -404,7 +335,6 @@ class DesignTab(ttk.Frame):
         if not l:
             return
         self.sel = lid
-        self._push_vars(l)
         self._loading = True
         self.l_name.set(l.name); self.l_path.set(l.path)
         self.l_color.set(l.color); self.l_font.set(l.font); self.l_box.set(l.box); self.l_boxcolor.set(l.box_color)
@@ -413,36 +343,17 @@ class DesignTab(ttk.Frame):
         is_text = l.kind == "text"
         self.text_frame.pack_forget(); self.image_frame.pack_forget()
         (self.text_frame if is_text else self.image_frame).pack(fill="x")
-        self.size_lbl.config(text="Text size px" if is_text else "Width %")
-        for w in self.height_items:
-            w.grid_remove() if is_text else w.grid()
         self.sel_lbl.config(text=f"{'T' if is_text else '▣'}  {l.name}  ·  {'text' if is_text else 'image'} layer")
         for row in self.text_only:
             for w in row:
                 w.grid() if is_text else w.grid_remove()
-        self._update_ov_info()
-        self._ov_part_changed()
         self.tl.redraw()
         self.draw_overlay()
 
-    def _push_vars(self, l):
-        """Copy the numeric fields of a layer (or the video) into the entry boxes (no re-render)."""
-        was = self._loading
-        self._loading = True
-        if l.kind == "video":
-            self.vposx.set(_pct(l.x)); self.vpos.set(_pct(l.y)); self.vsize.set(_pct(l.size))
-            self.vw.set(_pct(l.w)); self.vh.set(_pct(l.h))
-            self.vstart.set(f"{l.start:g}"); self.vend.set(f"{l.end:g}")
-            self._loading = was
-            return
-        self.l_x.set(_pct(l.x)); self.l_y.set(_pct(l.y))
-        self.l_size.set(_pct(l.size)); self.l_height.set(_pct(l.height))
-        self.l_start.set(f"{l.start:g}"); self.l_end.set(f"{l.end:g}")
-        self._loading = was
-
     def times_changed(self, layer):
-        """Called by the timeline while a bar is dragged."""
-        self._push_vars(layer)
+        """Called by the timeline while a bar is dragged (the bar already changed layer.start / end)."""
+        end = f"{layer.end:g}s" if layer.end > layer.start else "end"
+        self.pv_status.config(text=f"{layer.name}:  {layer.start:g}s \u2192 {end}")
         self.tl.redraw()
         self.draw_overlay()
 
@@ -458,11 +369,6 @@ class DesignTab(ttk.Frame):
             l.text = self.l_text.get("1.0", "end-1c")
         else:
             l.path = self.l_path.get().strip()
-        l.x, l.y = fnum(self.l_x, l.x, 0, 100), fnum(self.l_y, l.y, 0, 100)
-        l.size = fnum(self.l_size, l.size, 1, 400)
-        if l.kind == "image":
-            l.height = fnum(self.l_height, l.height, 0, 100)
-        l.start, l.end = fnum(self.l_start, l.start, 0, 100000), fnum(self.l_end, l.end, 0, 100000)
         l.color, l.font = self.l_color.get().strip() or "white", self.l_font.get() or l.font
         l.box, l.box_color = self.l_box.get() or "none", self.l_boxcolor.get().strip() or "black@0.6"
         self.tl.redraw()
@@ -522,33 +428,6 @@ class DesignTab(ttk.Frame):
         p = filedialog.askopenfilename(filetypes=IMG_TYPES)
         if p:
             var.set(p)
-
-    # ================= per-part overrides =================
-    def _ov_part_changed(self, _e=None):
-        if self.sel is None:
-            return
-        self.ov_value.set(self.design.overrides.get(f"{self.sel}:{self._idx(self.ov_part)}", ""))
-
-    def ov_set(self):
-        if self.sel is None or not self.ov_value.get().strip():
-            messagebox.showinfo("Different for one part", "Type the text (or NONE) first."); return
-        self.design.overrides[f"{self.sel}:{self._idx(self.ov_part)}"] = self.ov_value.get()
-        self.pv_part.set(self.ov_part.get())
-        self._pv_part_changed()
-        self._update_ov_info(); self.schedule_preview(100)
-
-    def ov_clear(self):
-        if self.sel is None:
-            return
-        self.design.overrides.pop(f"{self.sel}:{self._idx(self.ov_part)}", None)
-        self.ov_value.set("")
-        self._update_ov_info(); self.schedule_preview(100)
-
-    def _update_ov_info(self):
-        items = sorted((int(k.split(":")[1]) + 1, v) for k, v in self.design.overrides.items()
-                       if self.sel is not None and k.startswith(f"{self.sel}:"))
-        self.ov_info.config(text=("Own values:  " + ",  ".join(f"Part {n}: {v[:20]}" for n, v in items))
-                            if items else "No part-specific values for this layer.")
 
     # ================= template =================
     def save_design(self):
@@ -724,6 +603,12 @@ class DesignTab(ttk.Frame):
                                                tags="ov"), t)
             else:
                 c.create_rectangle(x0, y0, x1, y1, outline="#7c7c8a", dash=(3, 3), tags="ov")
+        if self._pdrag and any(self._guides):
+            W, H = CANVASES[self.design.canvas]
+            if self._guides[0]:
+                c.create_line(W / 2 * sc, 0, W / 2 * sc, H * sc, fill=GUIDE, dash=(6, 4), tags="ov")
+            if self._guides[1]:
+                c.create_line(0, H / 2 * sc, W * sc, H / 2 * sc, fill=GUIDE, dash=(6, 4), tags="ov")
 
     @staticmethod
     def _handles(l, r):
@@ -803,6 +688,11 @@ class DesignTab(ttk.Frame):
             denx, deny = W - wr, H - hr
             l.x = min(100.0, max(0.0, d["X"] + (dx / denx * 100 if denx > 1 else 0)))
             l.y = min(100.0, max(0.0, d["Y"] + (dy / deny * 100 if deny > 1 else 0)))
+            gx = gy = False
+            if not (getattr(e, "state", 0) & 1):                         # Shift held = no snapping
+                l.x, gx = center_snap(bl, bw, W, denx, d["X"], l.x)
+                l.y, gy = center_snap(bt, bh, H, deny, d["Y"], l.y)
+            self._guides = (gx, gy)
             self._ghost = (bl + (l.x - d["X"]) * denx / 100, bt + (l.y - d["Y"]) * deny / 100, bw, bh)
         else:
             hd = d["handle"]
@@ -815,7 +705,6 @@ class DesignTab(ttk.Frame):
             dxl = (W - nwr) * l.x / 100 - (W - wr) * d["X"] / 100     # how far the ref box's left / top moved
             dyt = (H - nhr) * l.y / 100 - (H - hr) * d["Y"] / 100
             self._ghost = (bl + dxl, bt + dyt, bw * fw, bh * fh)
-        self._push_vars(l)
         self.draw_overlay()
         self._readout(l)
 
@@ -849,7 +738,7 @@ class DesignTab(ttk.Frame):
     def _pv_up(self, _e):
         if not self._pdrag:
             return
-        self._pdrag, self._ghost = None, None
+        self._pdrag, self._ghost, self._guides = None, None, (False, False)
         self.draw_overlay()
         self.schedule_preview(0)
         self.tl.redraw()
@@ -870,7 +759,6 @@ class DesignTab(ttk.Frame):
         step = 1.0 if (e.state & 1) else 0.2
         l.x = min(100.0, max(0.0, l.x + dx * step))
         l.y = min(100.0, max(0.0, l.y + dy * step))
-        self._push_vars(l)
         self.draw_overlay()
         self._readout(l)
         self.schedule_preview(500)

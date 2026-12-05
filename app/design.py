@@ -354,6 +354,22 @@ def anchor_pct(canvas, old, new, pct, from_start, corner=False):
     return min(100.0, max(0.0, left / (canvas - new) * 100))
 
 
+SNAP_TOL = 0.02                              # snap when the centre is within 2% of the canvas size
+
+
+def center_snap(start0, size, canvas, den, pct0, pct, tol=SNAP_TOL):
+    """Centre snap on one axis while moving. start0 = item box start (output px) at pct0, size = box size,
+    den = canvas - ref size (how many px 100% moves). Returns (pct, snapped): if the box centre at `pct` is
+    within tol * canvas of the canvas centre, pct is solved so the box centre is exactly on it (for a single
+    text line / image / video that is pct = 50, the ffmpeg centring formula)."""
+    if den <= 1:
+        return pct, False
+    centre = start0 + (pct - pct0) * den / 100 + size / 2
+    if abs(centre - canvas / 2) > tol * canvas:
+        return pct, False
+    return min(100.0, max(0.0, pct0 + (canvas / 2 - size / 2 - start0) * 100 / den)), True
+
+
 def render_preview(ffmpeg, video, at, design, part_index, total, out_png, max_dim=600, rel_t=None):
     """One composed frame as PNG. Uses a grey dummy picture if no video is loaded yet."""
     W, H = CANVASES[design.canvas]
