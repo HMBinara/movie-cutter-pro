@@ -2,7 +2,7 @@
 import tkinter as tk
 from tkinter import ttk
 
-from app.config import PANEL, PANEL3, BORDER, TEXT, MUTED, ACCENT, ACCENT_SOFT, FONT
+from app.config import BG, PANEL, PANEL3, BORDER, TEXT, MUTED, ACCENT, ACCENT_SOFT, FONT
 
 
 def px(widget, n):
@@ -130,3 +130,58 @@ class Drawer(tk.Frame):
         self.hide()
         if self.on_close:
             self.on_close()
+
+
+class CompletionDialog(tk.Toplevel):
+    """Dark 'job finished' card: icon badge, title, headline, detail rows and buttons
+    [extra actions] [Open folder] [Done]. summary = app.job.Completion. Enter / Esc close it."""
+
+    BADGE = {"cut": "✂", "cut_design": "✔", "design": "✔"}
+
+    def __init__(self, master, summary, on_open=None, actions=()):
+        super().__init__(master, bg=PANEL)
+        self.withdraw()
+        self.title(summary.title)
+        self.resizable(False, False)
+        self.transient(master)
+        tk.Frame(self, bg=ACCENT, height=3).pack(fill="x")                       # accent strip on top
+        body = tk.Frame(self, bg=PANEL, padx=px(self, 26), pady=px(self, 20)); body.pack(fill="both")
+
+        head = tk.Frame(body, bg=PANEL); head.pack(fill="x")
+        d = px(self, 40)
+        badge = tk.Canvas(head, width=d, height=d, bg=PANEL, highlightthickness=0)
+        badge.create_oval(1, 1, d - 1, d - 1, fill=ACCENT_SOFT, outline=ACCENT, width=2)
+        badge.create_text(d / 2, d / 2, text=self.BADGE.get(summary.kind, "✔"), fill=ACCENT,
+                          font=(FONT, 14, "bold"))
+        badge.pack(side="left", padx=(0, 14))
+        titles = tk.Frame(head, bg=PANEL); titles.pack(side="left", fill="x")
+        tk.Label(titles, text=summary.title, bg=PANEL, fg=TEXT, font=(FONT, 13, "bold")).pack(anchor="w")
+        tk.Label(titles, text=summary.headline, bg=PANEL, fg=MUTED, font=(FONT, 10)).pack(anchor="w")
+
+        card = tk.Frame(body, bg=BG, highlightthickness=1, highlightbackground=BORDER,
+                        padx=px(self, 14), pady=px(self, 10))
+        card.pack(fill="x", pady=(16, 18))
+        card.columnconfigure(1, weight=1)
+        for r, (label, value) in enumerate(summary.details):
+            tk.Label(card, text=label, bg=BG, fg=MUTED, font=(FONT, 9)).grid(row=r, column=0, sticky="nw",
+                                                                              pady=3, padx=(0, 18))
+            tk.Label(card, text=value, bg=BG, fg=TEXT, font=(FONT, 9), wraplength=px(self, 380),
+                     justify="left").grid(row=r, column=1, sticky="w", pady=3)
+
+        row = tk.Frame(body, bg=PANEL); row.pack(fill="x")
+        ttk.Button(row, text="Done", style="Accent.TButton", command=self.destroy).pack(side="right")
+        if on_open and summary.folder:
+            ttk.Button(row, text="Open folder", command=lambda: (on_open(), self.destroy())).pack(
+                side="right", padx=(0, 8))
+        for text, cmd in actions:
+            ttk.Button(row, text=text, command=lambda c=cmd: (self.destroy(), c())).pack(side="left")
+        self.bind("<Escape>", lambda e: self.destroy())
+        self.bind("<Return>", lambda e: self.destroy())
+
+        self.update_idletasks()                                    # centre over the main window
+        x = master.winfo_rootx() + (master.winfo_width() - self.winfo_reqwidth()) // 2
+        y = master.winfo_rooty() + (master.winfo_height() - self.winfo_reqheight()) // 3
+        self.geometry(f"+{max(0, x)}+{max(0, y)}")
+        self.deiconify()
+        self.grab_set()
+        self.focus_set()

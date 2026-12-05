@@ -13,11 +13,12 @@ from ..splitter import make_parts
 from ..timeline import make_sequence, MediaItem, layout_cues, parse_time, parse_speed, SPEEDS
 from ..subtitles import parse_srt, cut_cues, adjust_cues, parse_rate, short_time, SYNC_PRESETS
 from ..job import (JobOptions, run_job, export_single_clip, edited_name, unique_path, same_file, source_paths,
-                   exported_parts, design_batch_jobs, run_design_batch, cut_and_save_options)
+                   exported_parts, design_batch_jobs, run_design_batch, cut_and_save_options,
+                   completion_summary)
 from .styles import apply_styles
 from ..design import Design, normalize_part_labels
 from .design_tab import DesignTab
-from .widgets import px, Rail, Drawer
+from .widgets import px, Rail, Drawer, CompletionDialog
 
 CHECK_ON, CHECK_OFF = "☑", "☐"
 # left rail: tool key -> (view, drawer page)
@@ -621,6 +622,9 @@ class App(tk.Tk):
         self.last_folder = folder
         self._cutting = exported_parts(opts)          # PartClip per part, ready for Add Design when it is done
         self._designed = bool(opts.design)           # parts already carry a design -> no "open in Design?" prompt
+        self._done = dict(kind="cut_design" if opts.design else "cut", indices=sorted(self.selected),
+                          total=len(self.parts), mode=opts.mode, sub_mode=sub_mode, quality=self.quality.get(),
+                          canvas=opts.design.canvas if opts.design else "")
         self._set_busy(True)
         threading.Thread(target=self._worker, args=(opts,), daemon=True).start()
 
@@ -738,6 +742,8 @@ class App(tk.Tk):
             sub_font=self.sub_font.get() or "Nirmala UI", sub_size=size, design=copy.deepcopy(self.design))
         jobs = design_batch_jobs(base, parts, folder)
         self.last_folder = folder
+        self._done = dict(kind="design", indices=[c.index for c in parts], total=parts[0].total,
+                          canvas=self.design.canvas, srt_count=sum(o.sub_mode == "srt" for o, _ in jobs))
         self._set_busy(True)
         self.status.set(f"Designing {len(jobs)} parts…")
         threading.Thread(target=self._batch_worker, args=(jobs,), daemon=True).start()
@@ -764,8 +770,7 @@ class App(tk.Tk):
         else:
             self.progress.config(value=100)
             self.status.set(f"Done — {total} designed part{'s' if total != 1 else ''} saved.")
-            messagebox.showinfo("Saved", f"{total} designed part{'s' if total != 1 else ''} saved in:\n"
-                                         f"{self.last_folder}")
+            self.show_done(folder=self.last_folder)
 
     def save_clip(self, save_copy):
         r = self._clip_options()
@@ -787,6 +792,9 @@ class App(tk.Tk):
             out = unique_path(str(src.parent / default))  # <name>_edited.mp4 next to the original
         out = os.path.normpath(os.path.abspath(out))
         self.last_folder = os.path.dirname(out)
+        label = opts.part_label if opts.part_label is not None else idx
+        self._done = dict(kind="design", indices=[label], canvas=self.design.canvas, file=out,
+                          clip=self.design_view.video_label())
         self._set_busy(True)
         self.status.set(f"Saving {Path(out).name}…")
         threading.Thread(target=self._save_worker, args=(opts, idx, out), daemon=True).start()
@@ -812,8 +820,8 @@ class App(tk.Tk):
             self.status.set("Cancelled — nothing was changed.")
         else:
             self.progress.config(value=100)
-            self.status.set(f"Saved — {out}")
-            messagebox.showinfo("Saved", f"Edited clip saved:\n{out}")
+            self.status.set(f"Saved — {Path(out).name}")
+            self.show_done()
 
     def _worker(self, opts):
         result, error = None, None
@@ -838,13 +846,16 @@ class App(tk.Tk):
             self.status.set(f"Done — {total} part{'s' if total != 1 else ''} saved.")
             if getattr(self, "_designed", False):         # Cut & Save: the parts already carry the design
                 self.last_cut_parts = []
-                messagebox.showinfo("Done", f"{total} designed part{'s' if total != 1 else ''} saved in:\n"
-                                            f"{self.last_folder}")
-                return
+                return self.show_done(folder=self.last_folder)
             self.last_cut_parts, self.last_cut_video = list(getattr(self, "_cutting", [])), self.video
-            if messagebox.askyesno("Done", f"{total} part{'s' if total != 1 else ''} saved in:\n{self.last_folder}"
-                                           f"\n\nOpen them in Design now?"):
-                self.add_design()
+            self.show_done(folder=self.last_folder, actions=[("🎨  Open in Design", self.add_design)])
+
+    def show_done(self, folder="", actions=()):
+        """Mode-aware completion card (Cut / Cut & Save / Design) built from what start() / save_* recorded."""
+        info = dict(getattr(self, "_done", None) or dict(kind="cut", indices=[]))
+        summary = completion_summary(info.pop("kind"), info.pop("indices"), folder, **info)
+        self._done = None
+        return CompletionDialog(self, summary, on_open=self.open_folder, actions=actions)
 
     def open_folder(self):
         if not self.last_folder:

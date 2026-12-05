@@ -251,6 +251,76 @@ def export_single_clip(opts: JobOptions, part_index: int, out_path: str, ctl: Jo
         _silent_remove(tmp)
 
 
+# ----- completion message (pure: the UI only shows it) -----
+@dataclass
+class Completion:
+    kind: str                       # "cut" | "cut_design" | "design"
+    title: str
+    headline: str
+    details: list                   # [(label, value)] rows
+    folder: str = ""                # what "Open folder" opens
+    file: str = ""                  # a single saved file (Save / Save Copy), else ""
+
+
+SUB_TEXT = {"burn": "Burned into the video", "srt": "Separate .srt per part", "none": "None"}
+
+
+def part_ranges(indices) -> str:
+    """0-based part indices -> '1–3, 5, 8–9' (real part numbers, ranges compressed)."""
+    nums = sorted({int(i) + 1 for i in indices})
+    out, k = [], 0
+    while k < len(nums):
+        j = k
+        while j + 1 < len(nums) and nums[j + 1] == nums[j] + 1:
+            j += 1
+        out.append(str(nums[k]) if j == k else f"{nums[k]}–{nums[j]}")
+        k = j + 1
+    return ", ".join(out)
+
+
+def completion_summary(kind, indices, folder="", *, total=None, mode="accurate", sub_mode="none", quality="",
+                       canvas="", file="", clip="", srt_count=0) -> Completion:
+    """What finished, for the completion dialog. kind:
+    "cut"        - Cut only: parts cut from the film (+ subtitles), no design;
+    "cut_design" - Cut & Save: parts cut AND designed in one pass, each with its own Part 1, Part 2 ...;
+    "design"     - Design only: Save All Parts / Save / Save Copy of clips that were already cut.
+    indices = 0-based part numbers that were written (real numbers, not list positions);
+    clip = what a single Save / Save Copy exported (e.g. 'Part 02', 'Timeline · 3 clips') instead of Parts."""
+    n = len(indices)
+    s = "s" if n != 1 else ""
+    canvas = " ".join(canvas.split())                      # "9:16 Reel  1080x1920" -> single spaces
+    parts = f"Part {part_ranges(indices)}" + (f" of {total}" if total else "")
+    subs = SUB_TEXT.get(sub_mode, "None")
+    rows = []
+    if kind == "cut":
+        title, head = "Cut finished", f"{n} part{s} cut from the film"
+        rows += [("Parts", parts),
+                 ("Mode", "Accurate (re-encoded)" if mode == "accurate" else "Fast (stream copy)"),
+                 ("Subtitles", subs)]
+        if quality:
+            rows.append(("Quality", quality))
+    elif kind == "cut_design":
+        title, head = "Cut & Save finished", f"{n} part{s} cut and designed"
+        rows += [("Parts", parts), ("Numbering", "Each part shows its own number"), ("Subtitles", subs)]
+        if canvas:
+            rows.append(("Canvas", canvas))
+        if quality:
+            rows.append(("Quality", quality))
+    elif kind == "design":
+        title = "Design export finished"
+        head = "Edited clip saved" if file else f"{n} part{s} designed"
+        rows.append(("Clip", clip) if clip else ("Parts", parts))
+        if canvas:
+            rows.append(("Canvas", canvas))
+        if srt_count:
+            rows.append(("Subtitles", f"{srt_count} .srt file{'s' if srt_count != 1 else ''} saved beside the parts"))
+    else:
+        raise ValueError(f"unknown completion kind: {kind}")
+    rows.append(("Saved to", file or folder))
+    rows.append(("Originals", "Untouched"))
+    return Completion(kind, title, head, rows, folder or (os.path.dirname(file) if file else ""), file)
+
+
 # ----- Cut & Save: cut the film AND draw the design on every part in one ffmpeg pass per part -----
 def cut_and_save_options(o: JobOptions, design, shown_part: int = 0) -> JobOptions:
     """run_job options for Cut & Save: every selected part is cut from the film (trim / speed / subtitles as set)
