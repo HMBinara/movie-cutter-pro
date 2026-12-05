@@ -1,7 +1,8 @@
 """Trim / speed / join maths (app/timeline.py) and the ffmpeg command they produce - no ffmpeg needed."""
 import unittest
 
-from app.timeline import (parse_time, parse_speed, atempo_chain, make_layout, layout_cues, build_program, Clip)
+from app.timeline import (parse_time, parse_speed, atempo_chain, make_layout, make_sequence, move_item, MediaItem,
+                          layout_cues, build_program, Clip)
 from app.ffmpeg_tools import build_command
 from app.config import QUALITY_PRESETS
 from app.subtitles import Cue
@@ -82,6 +83,26 @@ class Layouts(unittest.TestCase):
         out = layout_cues(lay, cues)                     # intro 4s at 2x = 2s, so out = 2 + (t - 10) / 2
         self.assertEqual([(c.text, c.start, c.end) for c in out], [("inside", 3, 4), ("crosses end", 16.5, 17)])
         self.assertEqual(layout_cues(None, cues), cues)
+
+
+    def test_sequence_of_many_clips(self):
+        items = [MediaItem("a.mp4", 10), MediaItem("film.mp4", 100, main=True), MediaItem("b.mp4", 20, False)]
+        lay = make_sequence(items, trim_start=10, trim_end=40)
+        self.assertEqual([(c.path, c.start, c.end, c.has_audio) for c in lay.clips],
+                         [("a.mp4", 0, 10, True), ("film.mp4", 10, 40, True), ("b.mp4", 0, 20, False)])
+        self.assertEqual(lay.main_index, 1)
+        self.assertEqual(lay.duration, 60)
+        self.assertEqual(lay.main_window(), (10, 40))
+        self.assertEqual([(c.path, a, b) for c, a, b in lay.pieces(35, 50)], [("film.mp4", 0, 5), ("b.mp4", 5, 15)])
+        reordered = move_item(items, 2, 0)                                   # drag b.mp4 to the front
+        self.assertEqual([i.path for i in reordered], ["b.mp4", "a.mp4", "film.mp4"])
+        self.assertEqual([i.path for i in items], ["a.mp4", "film.mp4", "b.mp4"])     # original list untouched
+        self.assertEqual(make_sequence(reordered).main_window(), (30, 130))
+        with self.assertRaises(ValueError):
+            make_sequence([MediaItem("a.mp4", 10)])                          # no main film
+        p = build_program(make_sequence(items).segments(0, 130), 1.0, (1280, 720))
+        self.assertEqual(p.n_inputs, 3)
+        self.assertTrue(p.filter.endswith("concat=n=3:v=1:a=1[pv][pa]"))
 
 
 class Commands(unittest.TestCase):

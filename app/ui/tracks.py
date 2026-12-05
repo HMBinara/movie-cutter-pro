@@ -1,10 +1,13 @@
 """Multi-track timeline (CapCut style): one row per layer, a rounded clip bar = when the layer is visible in each part.
 Click a row to select, drag a clip to move it, drag its edges to trim start / end, click the ruler to move the playhead.
+Row 0 is the Video: its bar = the part of every part that is exported (design.video_start / video_end, through
+the tab's _VideoTarget which has .start / .end like a layer); time outside it is shaded.
 The canvas has a fixed height and scrolls vertically; the ruler stays pinned at the top.
 All row maths uses canvas y (canvasy(e.y)); the ruler is hit-tested with window y (e.y < HEAD_H)."""
 import tkinter as tk
 import tkinter.font as tkfont
 from ..config import BG, PANEL, PANEL2, BORDER, TEXT, MUTED
+from ..design import video_window
 
 ROW_H, HEAD_H, LABEL_W, PAD = 30, 22, 140, 14
 BAR_PAD = 4                                   # gap between a clip bar and its row edges
@@ -58,6 +61,8 @@ class TrackTimeline(tk.Canvas):
 
     def _span(self, layer):
         """(start, effective_end) in seconds."""
+        if layer.kind == "video":
+            return video_window(self.tab.design, self.T)
         e = layer.end if layer.end > layer.start else self.T
         return layer.start, min(e, self.T)
 
@@ -108,11 +113,19 @@ class TrackTimeline(tk.Canvas):
         self.create_rectangle(0, 0, LABEL_W - 1, bottom + 2000, fill=PANEL, outline="")
         self.create_line(LABEL_W - 1, 0, LABEL_W - 1, bottom + 2000, fill=BORDER)
         part = self.tab._idx() + 1 if hasattr(self.tab, "_idx") else 1
-        self._row(0, "video", "Video", f"Part {part}", 0, self.T, selected=getattr(self.tab, "video_on", False))
+        vs, ve = video_window(d, self.T)
+        self._row(0, "video", "Video", f"Part {part}", vs, ve, selected=getattr(self.tab, "video_on", False),
+                  open_end=(d.video_end <= d.video_start))
+        self._clip_marks(vs, ve)
         for i, l in enumerate(d.layers, 1):
             s, e = self._span(l)
             self._row(i, l.kind, l.name, l.name, s, e, selected=(l.id == self.tab.sel and not getattr(self.tab, 'video_on', False)),
                       open_end=(l.end <= l.start))
+        # shade the time that is NOT exported (outside the Video bar)
+        for a, b in ((0.0, vs), (ve, self.T)):
+            if b - a > 0.01:
+                self.create_rectangle(self.t2x(a), HEAD_H, self.t2x(b), bottom, fill="#000000", outline="",
+                                      stipple="gray50")
         # playhead line through all rows
         x = self.t2x(self.tab.cur_time)
         self.create_line(x, HEAD_H, x, bottom + 2000, fill=PLAYHEAD, width=1)
@@ -145,14 +158,34 @@ class TrackTimeline(tk.Canvas):
             self.create_text(x1 - 8 - (6 if open_end else 0), cy, text=dur, anchor="e",
                              fill=_lighter(color, 0.6), font=self._small)
             room -= self._small.measure(dur) + 10
-        if row:
-            self.create_text(x0 + 8 + (4 if selected else 0), cy, text=self._fit(bar_text, self._font, room),
-                             anchor="w", fill="white", font=self._font)
+        self.create_text(x0 + 8 + (4 if selected else 0), cy, text=self._fit(bar_text, self._font, room),
+                         anchor="w", fill="white", font=self._font)
         if open_end and row:
             self.create_text(x1 - 4, cy, text="›", fill="white", anchor="e", font=("Segoe UI", 10, "bold"))
-        if selected and row:                                  # trim grips
+        if selected:                                          # trim grips
             for gx in (x0 + 3, x1 - 3):
                 self.create_line(gx, y0 + 6, gx, y1 - 6, fill="white", width=2)
+
+    def _clip_marks(self, vs, ve):
+        """Joined clips (Cut tab clip list) inside this part: a divider + the clip name on the Video bar."""
+        app = self.tab.app
+        lay = getattr(app, "layout", None)
+        if lay is None or len(lay.clips) < 2 or not app.parts:
+            return
+        a, b = app.parts[min(self.tab._idx(), len(app.parts) - 1)]
+        pieces = lay.pieces(a, b)
+        if len(pieces) < 2:
+            return
+        top = HEAD_H + BAR_PAD
+        for k, (clip, r0, r1) in enumerate(pieces):
+            x0, x1 = self.t2x(max(r0, vs)), self.t2x(min(r1, ve))
+            if k:
+                self.create_line(self.t2x(r0), top + 2, self.t2x(r0), top + ROW_H - 2 * BAR_PAD - 2, fill="white",
+                                 width=2)
+            name = clip.path.replace("\\", "/").rsplit("/", 1)[-1]
+            if x1 - x0 > 40 and k:
+                self.create_text(x0 + 6, top + (ROW_H - 2 * BAR_PAD) / 2, anchor="w", fill="#cfe6ff",
+                                 text=self._fit(name, self._small, x1 - x0 - 12), font=self._small)
 
     def _draw_ruler(self):
         """Time ruler drawn at the current scroll offset, so it never scrolls away."""
@@ -187,7 +220,10 @@ class TrackTimeline(tk.Canvas):
 
     # ----- mouse -----
     def _row_layer(self, cy):
+        """The layer on this row, or the tab's video target for row 0 (None if there is no such row)."""
         row = int((cy - HEAD_H) // ROW_H)
+        if row == 0 and cy >= HEAD_H:
+            return getattr(self.tab, "vtarget", None)
         layers = self.tab.design.layers
         return layers[row - 1] if 1 <= row <= len(layers) else None
 
@@ -217,13 +253,13 @@ class TrackTimeline(tk.Canvas):
             self.tab.set_time(self.x2t(e.x), quick=True)
             return
         cy = self.canvasy(e.y)
-        if HEAD_H + ROW_H > cy >= HEAD_H and hasattr(self.tab, "select_video"):   # Video row -> select the video
-            self.tab.select_video()
-            return
         layer = self._row_layer(cy)
         if not layer:
             return
-        self.tab.select_layer_id(layer.id)
+        if layer.kind == "video":                         # Video row -> select the video (bar can be trimmed too)
+            self.tab.select_video()
+        else:
+            self.tab.select_layer_id(layer.id)
         zone = self._zone(layer, e.x) if e.x >= LABEL_W else None
         if zone:
             s, eff = self._span(layer)

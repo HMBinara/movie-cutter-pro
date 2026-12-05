@@ -5,12 +5,24 @@ from tkinter import ttk, filedialog, messagebox
 from dataclasses import replace
 
 from ..config import BG, PANEL, PANEL2, BORDER, MUTED, ACCENT_HOVER
-from ..design import CANVASES, FONTS, Layer, Design, render_preview, resolve, active_at, image_size, video_box
+from ..design import (CANVASES, FONTS, VIDEO_FITS, HANDLES, Layer, Design, render_preview, resolve, active_at,
+                      image_size, video_box, drag_scale, anchor_pct)
 from .widgets import ScrollFrame, px
 from .tracks import TrackTimeline, mmss
 
 IMG_TYPES = [("Images", "*.png *.jpg *.jpeg *.webp *.bmp"), ("All files", "*.*")]
-RESIZE_CURSOR = "size_nw_se" if sys.platform.startswith("win") else "bottom_right_corner"
+if sys.platform.startswith("win"):
+    HANDLE_CURSOR = {"nw": "size_nw_se", "se": "size_nw_se", "ne": "size_ne_sw", "sw": "size_ne_sw",
+                     "e": "size_we", "w": "size_we", "n": "size_ns", "s": "size_ns"}
+else:
+    HANDLE_CURSOR = {"nw": "top_left_corner", "se": "bottom_right_corner", "ne": "top_right_corner",
+                     "sw": "bottom_left_corner", "e": "sb_h_double_arrow", "w": "sb_h_double_arrow",
+                     "n": "sb_v_double_arrow", "s": "sb_v_double_arrow"}
+CORNERS = ("nw", "ne", "se", "sw")
+
+
+def _pct(v):
+    return f"{v:.1f}".rstrip("0").rstrip(".")
 
 
 def fnum(var, default, lo=None, hi=None):
@@ -23,17 +35,22 @@ def fnum(var, default, lo=None, hi=None):
     return v
 
 
+def _dprop(name):
+    return property(lambda s: getattr(s.tab.design, name), lambda s, v: setattr(s.tab.design, name, v))
+
+
 class _VideoTarget:
-    """Lets the preview drag / resize / nudge code treat the video like a layer:
-    x / y / size map to design.video_x / video_y / video_size."""
+    """Lets the preview drag / resize / nudge code and the tracks timeline treat the video like a layer:
+    x / y / size / w / h map to design.video_x / video_y / video_size / video_w / video_h,
+    start / end to design.video_start / video_end (the Video track bar)."""
     id, kind, name = "video", "video", "Video"
 
     def __init__(self, tab):
         self.tab = tab
 
-    x = property(lambda s: s.tab.design.video_x, lambda s, v: setattr(s.tab.design, "video_x", v))
-    y = property(lambda s: s.tab.design.video_y, lambda s, v: setattr(s.tab.design, "video_y", v))
-    size = property(lambda s: s.tab.design.video_size, lambda s, v: setattr(s.tab.design, "video_size", v))
+    x, y, size = _dprop("video_x"), _dprop("video_y"), _dprop("video_size")
+    w, h = _dprop("video_w"), _dprop("video_h")
+    start, end = _dprop("video_start"), _dprop("video_end")
 
 
 class DesignTab(ttk.Frame):
@@ -59,6 +76,9 @@ class DesignTab(ttk.Frame):
         self.canvas_var = tk.StringVar()
         self.vsize, self.vpos, self.bgc = tk.StringVar(value="100"), tk.StringVar(value="50"), tk.StringVar(value="black")
         self.vposx = tk.StringVar(value="50")
+        self.vw, self.vh, self.vfit = tk.StringVar(value="0"), tk.StringVar(value="0"), tk.StringVar(value="fill")
+        self.vstart, self.vend = tk.StringVar(value="0"), tk.StringVar(value="0")
+        self.l_height = tk.StringVar()
         self.l_name, self.l_path = tk.StringVar(), tk.StringVar()
         self.l_x, self.l_y, self.l_size = tk.StringVar(), tk.StringVar(), tk.StringVar()
         self.l_start, self.l_end = tk.StringVar(), tk.StringVar()
@@ -70,9 +90,10 @@ class DesignTab(ttk.Frame):
         self._build()
         self._load_settings()
         self.reload_layers()
-        for v in (self.enabled, self.canvas_var, self.vsize, self.vpos, self.vposx, self.bgc):
+        for v in (self.enabled, self.canvas_var, self.vsize, self.vpos, self.vposx, self.bgc,
+                  self.vw, self.vh, self.vfit, self.vstart, self.vend):
             v.trace_add("write", self._settings_changed)
-        for v in (self.l_name, self.l_path, self.l_x, self.l_y, self.l_size, self.l_start, self.l_end,
+        for v in (self.l_name, self.l_path, self.l_x, self.l_y, self.l_size, self.l_height, self.l_start, self.l_end,
                   self.l_color, self.l_font, self.l_box, self.l_boxcolor):
             v.trace_add("write", self._layer_changed)
 
@@ -117,10 +138,19 @@ class DesignTab(ttk.Frame):
                         style="Panel.TCheckbutton").pack(anchor="w", pady=(0, 6))
         g = grid(b)
         field(g, 0, "Canvas", ttk.Combobox(g, textvariable=self.canvas_var, values=list(CANVASES), state="readonly"))
-        field(g, 1, "Video size %", ttk.Entry(g, textvariable=self.vsize, width=6))
-        field(g, 2, "Video  X %", ttk.Entry(g, textvariable=self.vposx, width=6),
+        field(g, 1, "Video size %", ttk.Entry(g, textvariable=self.vsize, width=6),
+              "fit", ttk.Combobox(g, textvariable=self.vfit, values=VIDEO_FITS, state="readonly", width=7))
+        field(g, 2, "Video  W %", ttk.Entry(g, textvariable=self.vw, width=6),
+              "H %", ttk.Entry(g, textvariable=self.vh, width=6))
+        field(g, 3, "Video  X %", ttk.Entry(g, textvariable=self.vposx, width=6),
               "Y %", ttk.Entry(g, textvariable=self.vpos, width=6))
-        field(g, 3, "Background", ttk.Entry(g, textvariable=self.bgc))
+        field(g, 4, "Video  start", ttk.Entry(g, textvariable=self.vstart, width=6),
+              "end", ttk.Entry(g, textvariable=self.vend, width=6))
+        field(g, 5, "Background", ttk.Entry(g, textvariable=self.bgc))
+        ttk.Label(g, text="W / H 0 = auto (size %, keep aspect). Drag the video's edges in the preview to stretch. "
+                          "Start / end = the part of each part that is exported (Video track bar).",
+                  style="Field.TLabel", wraplength=px(self, 335)).grid(row=6, column=0, columnspan=4, sticky="w",
+                                                                         pady=(0, 4))
 
         # --- selected layer ---
         sec("SELECTED LAYER")
@@ -148,7 +178,9 @@ class DesignTab(ttk.Frame):
 
         field(p, 2, "Position  X %", ttk.Entry(p, textvariable=self.l_x, width=6),
               "Y %", ttk.Entry(p, textvariable=self.l_y, width=6))
-        self.size_lbl = field(p, 3, "Size", ttk.Entry(p, textvariable=self.l_size))[0]
+        size_row = field(p, 3, "Size", ttk.Entry(p, textvariable=self.l_size, width=6),
+                         "H %", ttk.Entry(p, textvariable=self.l_height, width=6))
+        self.size_lbl, self.height_items = size_row[0], size_row[2:]       # H % = image only (0 = keep aspect)
         field(p, 4, "Time  start", ttk.Entry(p, textvariable=self.l_start, width=6),
               "end", ttk.Entry(p, textvariable=self.l_end, width=6))
         ttk.Label(p, text="Seconds inside each part. End 0 = until the part ends.",
@@ -205,7 +237,7 @@ class DesignTab(ttk.Frame):
                 continue
             ttk.Button(bar, text=item[0], width=max(3, len(item[0]) + 1), style="Tool.TButton",
                        command=item[1]).pack(side="left", padx=(0, 3))
-        ttk.Label(bar, text="Row order = drawing order. Drag bar to move, drag edges to trim.",
+        ttk.Label(bar, text="Row order = drawing order. Drag bar to move, drag edges to trim (Video too).",
                   style="Muted.TLabel").pack(side="left", padx=(10, 0))
         tbody = tk.Frame(tracks, bg=BG); tbody.pack(fill="both", expand=True)
         self.tl = TrackTimeline(tbody, self, height=130)
@@ -241,7 +273,7 @@ class DesignTab(ttk.Frame):
         self.canvas_lbl.place(x=8, y=6)
         self.pv_status = tk.Label(self.pv_area, text="", wraplength=px(self, 420), justify="right", **corner)
         self.pv_status.place(relx=1.0, x=-8, y=6, anchor="ne")
-        tk.Label(self.pv_area, text="Drag = move  ·  corner = resize  ·  arrows = nudge (Shift ×5)  ·  "
+        tk.Label(self.pv_area, text="Drag = move  ·  corner = resize  ·  edge = stretch  ·  arrows = nudge (Shift ×5)  ·  "
                                     "subtitles not shown here", **corner).place(x=8, rely=1.0, y=-4, anchor="sw")
         self.pv.bind("<Button-1>", self._pv_down)
         self.pv.bind("<B1-Motion>", self._pv_move)
@@ -311,6 +343,8 @@ class DesignTab(ttk.Frame):
         self.enabled.set(d.enabled); self.canvas_var.set(d.canvas)
         self.vsize.set(f"{d.video_size:g}"); self.vpos.set(f"{d.video_y:g}"); self.bgc.set(d.bg)
         self.vposx.set(f"{d.video_x:g}")
+        self.vw.set(f"{d.video_w:g}"); self.vh.set(f"{d.video_h:g}"); self.vfit.set(d.video_fit)
+        self.vstart.set(f"{d.video_start:g}"); self.vend.set(f"{d.video_end:g}")
         self._loading = False
         self._show_canvas()
 
@@ -327,9 +361,15 @@ class DesignTab(ttk.Frame):
         d.video_size = fnum(self.vsize, d.video_size, 10, 100)
         d.video_y = fnum(self.vpos, d.video_y, 0, 100)
         d.video_x = fnum(self.vposx, d.video_x, 0, 100)
+        vw, vh = fnum(self.vw, d.video_w, 0, 100), fnum(self.vh, d.video_h, 0, 100)
+        d.video_w, d.video_h = (0.0 if vw < 1 else max(5.0, vw)), (0.0 if vh < 1 else max(5.0, vh))
+        d.video_fit = self.vfit.get() if self.vfit.get() in VIDEO_FITS else "fill"
+        d.video_start, d.video_end = fnum(self.vstart, d.video_start, 0, 100000), fnum(self.vend, d.video_end, 0, 100000)
         d.bg = self.bgc.get().strip() or "black"
         self._show_canvas()
         self._calc_max_dim()
+        self.tl.redraw()
+        self.draw_overlay()
         self.schedule_preview()
 
     def reload_layers(self, select=None):
@@ -352,7 +392,7 @@ class DesignTab(ttk.Frame):
     def select_video(self):
         """The video box becomes the target (click it in the preview or the Video row in the tracks)."""
         self.video_on = True
-        self.sel_lbl.config(text="\u25b6  Video  \u00b7  size / X / Y are in OUTPUT DESIGN")
+        self.sel_lbl.config(text="\u25b6  Video  \u00b7  size / W / H / X / Y / start / end are in OUTPUT DESIGN")
         self.tl.redraw()
         self.draw_overlay()
 
@@ -374,6 +414,8 @@ class DesignTab(ttk.Frame):
         self.text_frame.pack_forget(); self.image_frame.pack_forget()
         (self.text_frame if is_text else self.image_frame).pack(fill="x")
         self.size_lbl.config(text="Text size px" if is_text else "Width %")
+        for w in self.height_items:
+            w.grid_remove() if is_text else w.grid()
         self.sel_lbl.config(text=f"{'T' if is_text else '▣'}  {l.name}  ·  {'text' if is_text else 'image'} layer")
         for row in self.text_only:
             for w in row:
@@ -388,12 +430,13 @@ class DesignTab(ttk.Frame):
         was = self._loading
         self._loading = True
         if l.kind == "video":
-            self.vposx.set(f"{l.x:.1f}".rstrip("0").rstrip(".")); self.vpos.set(f"{l.y:.1f}".rstrip("0").rstrip("."))
-            self.vsize.set(f"{l.size:.1f}".rstrip("0").rstrip("."))
+            self.vposx.set(_pct(l.x)); self.vpos.set(_pct(l.y)); self.vsize.set(_pct(l.size))
+            self.vw.set(_pct(l.w)); self.vh.set(_pct(l.h))
+            self.vstart.set(f"{l.start:g}"); self.vend.set(f"{l.end:g}")
             self._loading = was
             return
-        self.l_x.set(f"{l.x:.1f}".rstrip("0").rstrip(".")); self.l_y.set(f"{l.y:.1f}".rstrip("0").rstrip("."))
-        self.l_size.set(f"{l.size:.1f}".rstrip("0").rstrip("."))
+        self.l_x.set(_pct(l.x)); self.l_y.set(_pct(l.y))
+        self.l_size.set(_pct(l.size)); self.l_height.set(_pct(l.height))
         self.l_start.set(f"{l.start:g}"); self.l_end.set(f"{l.end:g}")
         self._loading = was
 
@@ -417,6 +460,8 @@ class DesignTab(ttk.Frame):
             l.path = self.l_path.get().strip()
         l.x, l.y = fnum(self.l_x, l.x, 0, 100), fnum(self.l_y, l.y, 0, 100)
         l.size = fnum(self.l_size, l.size, 1, 400)
+        if l.kind == "image":
+            l.height = fnum(self.l_height, l.height, 0, 100)
         l.start, l.end = fnum(self.l_start, l.start, 0, 100000), fnum(self.l_end, l.end, 0, 100000)
         l.color, l.font = self.l_color.get().strip() or "white", self.l_font.get() or l.font
         l.box, l.box_color = self.l_box.get() or "none", self.l_boxcolor.get().strip() or "black@0.6"
@@ -635,7 +680,7 @@ class DesignTab(ttk.Frame):
                 return None
             sz = image_size(self.app.ffprobe, val) or (1, 1)
             w = W * l.size / 100
-            h = w * sz[1] / sz[0]
+            h = H * l.height / 100 if l.height > 0 else w * sz[1] / sz[0]
             return ((W - w) * l.x / 100, (H - h) * l.y / 100, w, h), w, h
         fs = max(8, int(l.size * k))
         lh = int(fs * 1.4)
@@ -669,7 +714,8 @@ class DesignTab(ttk.Frame):
             x1, y1 = x0 + b[2] * sc, y0 + b[3] * sc
             if (l.kind == "video") or (l.id == self.sel and not self.video_on):
                 c.create_rectangle(x0, y0, x1, y1, outline=ACCENT_HOVER, width=2, tags="ov")
-                c.create_rectangle(x1 - 6, y1 - 6, x1 + 6, y1 + 6, fill=ACCENT_HOVER, outline="white", tags="ov")
+                for hx, hy in self._handles(l, (x0, y0, x1, y1)).values():
+                    c.create_rectangle(hx - 5, hy - 5, hx + 5, hy + 5, fill=ACCENT_HOVER, outline="white", tags="ov")
                 ty = y0 - 18 if y0 >= 18 else y1 + 2
                 t = c.create_text(x0 + 6, ty + 8, text=l.name, anchor="w", fill="white",
                                   font=("Segoe UI", 8, "bold"), tags="ov")
@@ -679,32 +725,47 @@ class DesignTab(ttk.Frame):
             else:
                 c.create_rectangle(x0, y0, x1, y1, outline="#7c7c8a", dash=(3, 3), tags="ov")
 
+    @staticmethod
+    def _handles(l, r):
+        """{handle: (x, y)} for a box r = (x0, y0, x1, y1) in preview pixels.
+        Text only has corners (its size is the font size); images and the video also get edge handles."""
+        x0, y0, x1, y1 = r
+        xm, ym = (x0 + x1) / 2, (y0 + y1) / 2
+        pts = {"nw": (x0, y0), "n": (xm, y0), "ne": (x1, y0), "e": (x1, ym),
+               "se": (x1, y1), "s": (xm, y1), "sw": (x0, y1), "w": (x0, ym)}
+        names = CORNERS if l.kind == "text" else HANDLES
+        return {k: pts[k] for k in names}
+
     def _hit(self, e):
-        """('resize'|'move', layer, geom) for the thing under the mouse, else None."""
+        """('resize'|'move', layer, geom, handle) for the thing under the mouse, else None."""
         sc = self.pv_scale
         sel = self.vtarget if self.video_on else (self.design.layer(self.sel) if self.sel is not None else None)
         if sel:
             g = self._geom(sel)
-            if g and abs(e.x - (g[0][0] + g[0][2]) * sc) <= 9 and abs(e.y - (g[0][1] + g[0][3]) * sc) <= 9:
-                return "resize", sel, g
+            if g:
+                b = g[0]
+                r = (b[0] * sc, b[1] * sc, (b[0] + b[2]) * sc, (b[1] + b[3]) * sc)
+                for name, (hx, hy) in self._handles(sel, r).items():
+                    if abs(e.x - hx) <= 8 and abs(e.y - hy) <= 8:
+                        return "resize", sel, g, name
         ox, oy = e.x / sc, e.y / sc
         for l in reversed(self.design.layers):
             g = self._geom(l)
             if g:
                 b = g[0]
                 if b[0] <= ox <= b[0] + b[2] and b[1] <= oy <= b[1] + b[3]:
-                    return "move", l, g
+                    return "move", l, g, None
         g = self._video_geom()
         b = g[0]
         if b[0] <= ox <= b[0] + b[2] and b[1] <= oy <= b[1] + b[3]:
-            return "move", self.vtarget, g
+            return "move", self.vtarget, g, None
         return None
 
     def _pv_hover(self, e):
         if self._pv_img is None or self._pdrag:
             return
         h = self._hit(e)
-        self.pv.config(cursor=RESIZE_CURSOR if h and h[0] == "resize" else ("fleur" if h else ""))
+        self.pv.config(cursor=HANDLE_CURSOR[h[3]] if h and h[0] == "resize" else ("fleur" if h else ""))
 
     def _pv_down(self, e):
         self.pv.focus_set()
@@ -713,7 +774,7 @@ class DesignTab(ttk.Frame):
         h = self._hit(e)
         if not h:
             return
-        mode, l, g = h
+        mode, l, g, handle = h
         if self._pv_job:                                  # no re-render in the middle of a drag (avoids jumps)
             self.after_cancel(self._pv_job); self._pv_job = None
         if l.kind == "video":
@@ -722,8 +783,9 @@ class DesignTab(ttk.Frame):
         elif l.id != self.sel or self.video_on:
             self.select_layer_id(l.id)
         W, H = CANVASES[self.design.canvas]
-        self._pdrag = dict(mode=mode, lid=l.id, x0=e.x, y0=e.y, box=g[0], wr=g[1], hr=g[2],
-                           X=l.x, Y=l.y, size=l.size, W=W, H=H)
+        self._pdrag = dict(mode=mode, handle=handle, lid=l.id, x0=e.x, y0=e.y, box=g[0], wr=g[1], hr=g[2],
+                           X=l.x, Y=l.y, size=l.size, W=W, H=H, height=getattr(l, "height", 0.0),
+                           vw=getattr(l, "w", 0.0), vh=getattr(l, "h", 0.0))
         self._ghost = g[0]
 
     def _pv_move(self, e):
@@ -743,23 +805,46 @@ class DesignTab(ttk.Frame):
             l.y = min(100.0, max(0.0, d["Y"] + (dy / deny * 100 if deny > 1 else 0)))
             self._ghost = (bl + (l.x - d["X"]) * denx / 100, bt + (l.y - d["Y"]) * deny / 100, bw, bh)
         else:
-            f = max(0.1, (bw + dx) / bw)
-            lo, hi = {"text": (6, 400), "video": (10, 100)}.get(l.kind, (2, 100))
-            l.size = min(hi, max(lo, d["size"] * f))
-            f = l.size / d["size"]
-            nwr, nhr = wr * f, hr * f
-            # keep the top-left edge where it was; if there was no free room on an axis (e.g. a full-width
-            # video), keep its % instead - otherwise (W - wr) = 0 would snap it to the left / top edge
-            if W - nwr > 1 and W - wr > 1:
-                l.x = min(100.0, max(0.0, (W - wr) * d["X"] / 100 / (W - nwr) * 100))
-            if H - nhr > 1 and H - hr > 1:
-                l.y = min(100.0, max(0.0, (H - hr) * d["Y"] / 100 / (H - nhr) * 100))
+            hd = d["handle"]
+            fw, fh = self._apply_scale(l, d, *drag_scale(d["box"], hd, dx, dy))
+            nwr, nhr = wr * fw, hr * fh
+            # the side / corner opposite the handle stays put (a full-width video keeps its % on corner drags)
+            corner = hd in CORNERS
+            l.x = anchor_pct(W, wr, nwr, d["X"], "w" in hd, corner)
+            l.y = anchor_pct(H, hr, nhr, d["Y"], "n" in hd, corner)
             dxl = (W - nwr) * l.x / 100 - (W - wr) * d["X"] / 100     # how far the ref box's left / top moved
             dyt = (H - nhr) * l.y / 100 - (H - hr) * d["Y"] / 100
-            self._ghost = (bl + dxl, bt + dyt, bw * f, bh * f)
+            self._ghost = (bl + dxl, bt + dyt, bw * fw, bh * fh)
         self._push_vars(l)
         self.draw_overlay()
         self._readout(l)
+
+    @staticmethod
+    def _apply_scale(l, d, fw, fh):
+        """Apply width / height factors to the target's size fields (with limits); returns the real factors.
+        text: font size (corners only)  ·  image: width % + height % (height stays 'auto' on corner drags)
+        video: old auto size % on corner drags, otherwise an explicit W x H box (starts from the current box)."""
+        W, H = d["W"], d["H"]
+        if l.kind == "text":
+            l.size = min(400.0, max(6.0, d["size"] * fw))
+            f = l.size / d["size"]
+            return f, f
+        if l.kind == "image":
+            l.size = min(100.0, max(1.0, d["size"] * fw))
+            rw = l.size / d["size"]
+            if d["height"] <= 0 and abs(fw - fh) < 1e-9:
+                return rw, rw
+            h0 = d["height"] or max(0.1, d["hr"] / H * 100)
+            l.height = min(100.0, max(1.0, h0 * fh))
+            return rw, l.height / h0
+        if d["vw"] <= 0 and d["vh"] <= 0 and abs(fw - fh) < 1e-9:
+            l.size = min(100.0, max(10.0, d["size"] * fw))
+            f = l.size / d["size"]
+            return f, f
+        w0 = d["vw"] or max(0.1, d["wr"] / W * 100)
+        h0 = d["vh"] or max(0.1, d["hr"] / H * 100)
+        l.w, l.h = min(100.0, max(5.0, w0 * fw)), min(100.0, max(5.0, h0 * fh))
+        return l.w / w0, l.h / h0
 
     def _pv_up(self, _e):
         if not self._pdrag:
@@ -770,7 +855,12 @@ class DesignTab(ttk.Frame):
         self.tl.redraw()
 
     def _readout(self, l):
-        size = f"{l.size:.0f}px" if l.kind == "text" else f"{l.size:.1f}%"
+        if l.kind == "text":
+            size = f"{l.size:.0f}px"
+        elif l.kind == "image":
+            size = f"W {l.size:.1f}%  H " + (f"{l.height:.1f}%" if l.height > 0 else "auto")
+        else:
+            size = f"W {l.w:.1f}%  H {l.h:.1f}%" if (l.w > 0 or l.h > 0) else f"{l.size:.1f}%"
         self.pv_status.config(text=f"{l.name}:  X {l.x:.1f}%   Y {l.y:.1f}%   size {size}")
 
     def _nudge(self, dx, dy, e):

@@ -13,6 +13,7 @@ CANVASES = {
     "16:9 YouTube  1280x720": (1280, 720),
 }
 DEFAULT_CANVAS = "9:16 Reel  1080x1920"
+VIDEO_FITS = ("fill", "fit", "stretch")      # how the film fills an explicit Video W x H box
 
 FONT_FILES = {
     "Nirmala UI Bold": ["NirmalaB.ttf", "Nirmala.ttf"],
@@ -64,6 +65,7 @@ class Layer:
     x: float = 50.0                  # % across (0 left ... 100 right)
     y: float = 50.0                  # % down
     size: float = 40.0               # text: pixels (at 1080 wide) | image: width as % of canvas
+    height: float = 0.0              # image only: height as % of canvas; 0 = keep the picture's aspect
     color: str = "white"
     font: str = "Nirmala UI Bold"
     box: str = "none"                # none | filled | outline
@@ -88,7 +90,12 @@ class Design:
     bg: str = "black"
     video_y: float = 50.0            # vertical position of the video on the canvas (%)
     video_x: float = 50.0            # horizontal position of the video on the canvas (%)
-    video_size: float = 100.0        # video size (% of the canvas)
+    video_size: float = 100.0        # video size (% of the canvas) - used while video_w / video_h are 0
+    video_w: float = 0.0             # video box width  % of canvas; 0 = auto (video_size, keep aspect)
+    video_h: float = 0.0             # video box height % of canvas; 0 = auto
+    video_fit: str = "fill"          # with a W x H box: fill (crop) | fit (bars) | stretch
+    video_start: float = 0.0         # Video track bar: seconds of every part that are kept ...
+    video_end: float = 0.0           # ... from start to end (0 = until the part ends)
     layers: list = field(default_factory=default_layers)
     overrides: dict = field(default_factory=dict)    # "layerId:partIndex" -> text / image path / NONE
 
@@ -110,7 +117,10 @@ class Design:
                       bg=d.get("bg", "black"), video_y=float(d.get("video_y", 50)),
                       video_x=float(d.get("video_x", 50)),
                       video_size=float(d.get("video_size", 100)), layers=layers or default_layers(),
-                      overrides=dict(d.get("overrides", {})))
+                      overrides=dict(d.get("overrides", {})),
+                      video_w=float(d.get("video_w", 0)), video_h=float(d.get("video_h", 0)),
+                      video_fit=d.get("video_fit") if d.get("video_fit") in VIDEO_FITS else "fill",
+                      video_start=float(d.get("video_start", 0)), video_end=float(d.get("video_end", 0)))
 
 
 def resolve(design, layer, part_index, total):
@@ -133,14 +143,29 @@ def active_at(layer, t):
     return t >= max(0.0, layer.start) - 1e-6 and (layer.end <= layer.start or t <= layer.end + 1e-6)
 
 
-def _enable(layer, at_rel):
-    """(visible, ffmpeg 'enable' option). With at_rel (preview) the time test is done here in Python."""
+def video_window(design, dur):
+    """(start, end) seconds of a part of length dur that are exported = the Video track bar.
+    video_end 0 (or before the start) = until the part ends."""
+    dur = max(0.0, float(dur))
+    a = min(max(0.0, design.video_start), max(0.0, dur - 0.5))
+    b = min(design.video_end, dur) if design.video_end > a else dur
+    if b - a < 0.1:
+        b = dur
+    return a, b
+
+
+def _enable(layer, at_rel, offset=0.0):
+    """(visible, ffmpeg 'enable' option). With at_rel (preview) the time test is done here in Python.
+    offset = seconds cut from the start of the part by the Video track (layer times stay in part time)."""
     if at_rel is not None:
         return active_at(layer, at_rel), ""
-    s, e = max(0.0, layer.start), layer.end
-    if s <= 0 and e <= 0:
+    open_end = layer.end <= layer.start
+    s, e = max(0.0, max(0.0, layer.start) - offset), layer.end - offset
+    if not open_end and e <= 0:
+        return False, ""                    # the layer ends before the kept video starts
+    if s <= 0 and open_end:
         return True, ""
-    if e <= s:
+    if open_end:
         return True, f":enable='gte(t,{s:g})'"
     return True, f":enable='between(t,{s:g},{e:g})'"
 
@@ -182,10 +207,28 @@ def _drawtext(fontfile, fname, color, fs, x, y_expr, extra=""):
             f"x=(w-text_w)*{x:g}/100:y={y_expr}{extra}")
 
 
+def _even(v):
+    return max(2, int(v) // 2 * 2)
+
+
+def video_box_size(design):
+    """(w, h) of an explicit Video W x H box in output pixels, or None while it is auto (old video_size)."""
+    if design.video_w <= 0 and design.video_h <= 0:
+        return None
+    W, H = CANVASES[design.canvas]
+    pw = min(100.0, design.video_w or design.video_size)
+    ph = min(100.0, design.video_h or design.video_size)
+    return _even(W * pw / 100), _even(H * ph / 100)
+
+
 def video_box(design, src_w, src_h):
     """(left, top, w, h) of the video on the canvas in output pixels - same maths as build_graph
     (scale into the size box keeping aspect, then pad at video_x / video_y)."""
     W, H = CANVASES[design.canvas]
+    box = video_box_size(design)
+    if box:                                  # explicit W x H: the box itself is placed on the canvas
+        w, h = box
+        return (W - w) * design.video_x / 100, (H - h) * design.video_y / 100, w, h
     bw, bh = max(2, int(W * design.video_size / 100) // 2 * 2), max(2, int(H * design.video_size / 100) // 2 * 2)
     sw, sh = max(1, src_w), max(1, src_h)
     # like ffmpeg scale=...:force_original_aspect_ratio=decrease:force_divisible_by=2:
@@ -198,17 +241,33 @@ def video_box(design, src_w, src_h):
     return (W - w) * design.video_x / 100, (H - h) * design.video_y / 100, w, h
 
 
+def _video_chain(design, vin, bg):
+    """Scale the film into its box: old auto mode (video_size, keep aspect) or an explicit W x H box."""
+    W, H = CANVASES[design.canvas]
+    box = video_box_size(design)
+    if not box:
+        vw, vh = _even(W * design.video_size / 100), _even(H * design.video_size / 100)
+        return f"{vin}scale=w={vw}:h={vh}:force_original_aspect_ratio=decrease:force_divisible_by=2"
+    bw, bh = box
+    if design.video_fit == "stretch":
+        return f"{vin}scale={bw}:{bh},setsar=1"
+    if design.video_fit == "fit":
+        return (f"{vin}scale=w={bw}:h={bh}:force_original_aspect_ratio=decrease:force_divisible_by=2,setsar=1,"
+                f"pad={bw}:{bh}:(ow-iw)/2:(oh-ih)/2:color={bg}")
+    return f"{vin}scale=w={bw}:h={bh}:force_original_aspect_ratio=increase,setsar=1,crop={bw}:{bh}"
+
+
 def build_graph(design, part_index, total, workdir, sub_filter=None, preview=None, at_rel=None,
-                vin="[0:v]", img_base=1):
+                vin="[0:v]", img_base=1, t_offset=0.0):
     """vin = label of the video stream; img_base = ffmpeg input index of the first layer image
-    (a timeline.Program puts its source pieces first, so then vin='[pv]' and img_base=program.n_inputs)."""
+    (a timeline.Program puts its source pieces first, so then vin='[pv]' and img_base=program.n_inputs).
+    t_offset = seconds the export skips at the start of the part (Video track bar, see video_window);
+    layer times are in part time, so their enable windows move back by it. The preview passes at_rel instead."""
     W, H = CANVASES[design.canvas]
     k = W / 1080
     bg = _col(design.bg, "black")
-    vw = max(2, int(W * design.video_size / 100) // 2 * 2)
-    vh = max(2, int(H * design.video_size / 100) // 2 * 2)
 
-    first = f"{vin}scale=w={vw}:h={vh}:force_original_aspect_ratio=decrease:force_divisible_by=2"
+    first = _video_chain(design, vin, bg)
     if sub_filter:
         first += "," + sub_filter          # subtitles stay inside the video area
     first += f",pad={W}:{H}:(ow-iw)*{design.video_x:g}/100:(oh-ih)*{design.video_y:g}/100:color={bg}[c0]"
@@ -218,7 +277,7 @@ def build_graph(design, part_index, total, workdir, sub_filter=None, preview=Non
         val = resolve(design, layer, part_index, total)
         if not val or not val.strip():
             continue
-        visible, en = _enable(layer, at_rel)
+        visible, en = _enable(layer, at_rel, t_offset)
         if not visible:
             continue
         cur, nxt = f"[c{n}]", f"[c{n + 1}]"
@@ -228,7 +287,8 @@ def build_graph(design, part_index, total, workdir, sub_filter=None, preview=Non
             images.append(val)
             idx = img_base + len(images) - 1
             iw = max(2, int(W * layer.size / 100))
-            chains.append(f"[{idx}:v]format=rgba,scale=w={iw}:h=-1[im{idx}]")
+            ih = max(2, int(H * layer.height / 100)) if layer.height > 0 else -1
+            chains.append(f"[{idx}:v]format=rgba,scale=w={iw}:h={ih}[im{idx}]")
             chains.append(f"{cur}[im{idx}]overlay=x=(W-w)*{layer.x:g}/100:y=(H-h)*{layer.y:g}/100{en}{nxt}")
             n += 1
         else:
@@ -263,6 +323,35 @@ def build_graph(design, part_index, total, workdir, sub_filter=None, preview=Non
     final = f"scale={preview[0]}:{preview[1]}" if preview else "null"
     chains.append(f"[c{n}]{final}[out]")
     return Graph(";".join(chains), "[out]", images)
+
+
+# ----- resize maths for the Design tab handles (pure, so it is unit-tested) -----
+HANDLES = ("nw", "n", "ne", "e", "se", "s", "sw", "w")      # corners keep the aspect, edges stretch one side
+
+
+def drag_scale(box, handle, dx, dy):
+    """(fw, fh): how much the width / height of box (left, top, w, h) changes when `handle` is dragged by
+    (dx, dy) output pixels. Corners scale both sides by the same factor; e / w only width, n / s only height."""
+    _, _, w, h = box
+    w, h = max(1e-6, w), max(1e-6, h)
+    sx = (w + dx) / w if "e" in handle else ((w - dx) / w if "w" in handle else 1.0)
+    sy = (h + dy) / h if "s" in handle else ((h - dy) / h if "n" in handle else 1.0)
+    if len(handle) == 2:
+        f = max(0.05, sx if abs(sx - 1) >= abs(sy - 1) else sy)
+        return f, f
+    return max(0.05, sx), max(0.05, sy)
+
+
+def anchor_pct(canvas, old, new, pct, from_start, corner=False):
+    """New position % on one axis after the item size changed old -> new (output px), so the opposite edge
+    stays where it was. from_start = the handle is on the left / top side (then the right / bottom edge stays).
+    Position formula as in ffmpeg: left = (canvas - size) * pct / 100."""
+    if abs(new - old) < 1e-9 or canvas - new <= 1:
+        return pct
+    if canvas - old <= 1 and corner:         # e.g. a full-width video: keep it centred instead of snapping left
+        return pct
+    left = (canvas - old) * pct / 100 + ((old - new) if from_start else 0.0)
+    return min(100.0, max(0.0, left / (canvas - new) * 100))
 
 
 def render_preview(ffmpeg, video, at, design, part_index, total, out_png, max_dim=600, rel_t=None):

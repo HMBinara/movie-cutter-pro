@@ -1,4 +1,4 @@
-"""The edited programme: trim the film, change its speed, join a second clip before / after it.
+"""The edited programme: trim the film, change its speed, join more clips before / after it in any order.
 Pure logic (no Tk, no ffmpeg calls) so it is unit-testable.
 
 "Output time" = time in the finished video (what parts, the Design tab and subtitles use).
@@ -87,6 +87,19 @@ class Layout:
             t += d
         return out
 
+    def spans(self):
+        """Public: [(clip, out_start, out_end)] in play order (for drawing the clips lane)."""
+        return self._spans()
+
+    def pieces(self, a, b):
+        """[(clip, rel_start, rel_end)] - which clip plays when inside output range [a, b], times relative to a."""
+        out = []
+        for c, o0, o1 in self._spans():
+            lo, hi = max(a, o0), min(b, o1)
+            if hi - lo > 0.01:
+                out.append((c, lo - a, hi - a))
+        return out
+
     def segments(self, a, b):
         """Source pieces [(clip, src_start, src_end)] that make up output range [a, b]."""
         segs = []
@@ -111,21 +124,58 @@ class Layout:
         return o0, o1
 
 
-def make_layout(main_path, main_dur, *, trim_start=0.0, trim_end=0.0, speed=1.0, join_path="", join_dur=0.0,
-                join_before=False, main_audio=True, join_audio=True, size=(1280, 720), fps=0.0) -> Layout:
-    """trim_end 0 = until the end of the film. Raises ValueError for an impossible window."""
-    end = main_dur if trim_end <= 0 else min(trim_end, main_dur)
+@dataclass
+class MediaItem:
+    """One file in the clip list (Cut tab). Exactly one item is the main film (gets the trim + subtitles)."""
+    path: str
+    duration: float
+    has_audio: bool = True
+    main: bool = False
+
+
+def move_item(items, src, dst):
+    """New list with items[src] moved to index dst (dst counted after the removal, clamped)."""
+    items = list(items)
+    if not 0 <= src < len(items):
+        return items
+    it = items.pop(src)
+    items.insert(max(0, min(dst, len(items))), it)
+    return items
+
+
+def make_sequence(items, *, trim_start=0.0, trim_end=0.0, speed=1.0, size=(1280, 720), fps=0.0) -> Layout:
+    """Join MediaItems in list order. The main film is trimmed (trim_end 0 = to its end); the other clips play
+    whole. Raises ValueError for an impossible window / speed or a bad list."""
+    mains = [k for k, it in enumerate(items) if it.main]
+    if len(mains) != 1:
+        raise ValueError("Choose the film first (exactly one clip must be the main film)")
+    main_index = mains[0]
+    m = items[main_index]
+    end = m.duration if trim_end <= 0 else min(trim_end, m.duration)
     start = max(0.0, trim_start)
     if end - start < 1.0:
         raise ValueError("Trim: end must be at least 1 second after start (and inside the film)")
     if not MIN_SPEED <= speed <= MAX_SPEED:
         raise ValueError(f"speed must be between {MIN_SPEED:g}x and {MAX_SPEED:g}x")
-    clips = [Clip(main_path, start, end, main_audio)]
-    main_index = 0
-    if join_path and join_dur > 0.1:
-        extra = Clip(join_path, 0.0, join_dur, join_audio)
-        clips, main_index = ([extra] + clips, 1) if join_before else (clips + [extra], 0)
+    clips = []
+    for k, it in enumerate(items):
+        if k == main_index:
+            clips.append(Clip(m.path, start, end, m.has_audio))
+        elif it.duration > 0.1:
+            clips.append(Clip(it.path, 0.0, float(it.duration), it.has_audio))
+        else:
+            raise ValueError(f"Clip is too short to join: {it.path}")
     return Layout(clips, float(speed), main_index, (max(2, int(size[0]) // 2 * 2), max(2, int(size[1]) // 2 * 2)), fps)
+
+
+def make_layout(main_path, main_dur, *, trim_start=0.0, trim_end=0.0, speed=1.0, join_path="", join_dur=0.0,
+                join_before=False, main_audio=True, join_audio=True, size=(1280, 720), fps=0.0) -> Layout:
+    """One film + optional single intro / outro (kept for old callers; the UI uses make_sequence)."""
+    items = [MediaItem(main_path, main_dur, main_audio, main=True)]
+    if join_path and join_dur > 0.1:
+        extra = MediaItem(join_path, join_dur, join_audio)
+        items = [extra] + items if join_before else items + [extra]
+    return make_sequence(items, trim_start=trim_start, trim_end=trim_end, speed=speed, size=size, fps=fps)
 
 
 def layout_cues(layout, cues):

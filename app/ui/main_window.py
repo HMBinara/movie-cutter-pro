@@ -8,7 +8,7 @@ from ..config import (APP_NAME, BG, PANEL, PANEL2, TEXT, MUTED, ACCENT, DIM, QUA
 from ..utils import find_tool, fmt, unique_folder
 from ..ffmpeg_tools import probe, detect_gpu, JobControl
 from ..splitter import make_parts
-from ..timeline import make_layout, layout_cues, parse_time, parse_speed, SPEEDS
+from ..timeline import make_sequence, MediaItem, move_item, layout_cues, parse_time, parse_speed, SPEEDS
 from ..subtitles import parse_srt, cut_cues, adjust_cues, parse_rate, short_time, SYNC_PRESETS
 from ..job import JobOptions, run_job, export_single_clip, edited_name, unique_path, same_file
 from .styles import apply_styles
@@ -43,7 +43,9 @@ class App(tk.Tk):
 
         self.ffmpeg, self.ffprobe = find_tool("ffmpeg"), find_tool("ffprobe")
         self.video, self.duration, self.parts = "", 0.0, []   # duration = length of the EDITED video
-        self.main_info, self.join_path, self.join_info = None, "", None
+        self.main_info = None
+        self.media = []                             # timeline.MediaItem list in play order (one is the main film)
+        self.clip_sel, self._clip_drag = None, None  # selected clip index in the Clips lane / drag state
         self.layout = None                          # timeline.Layout: trim / speed / join (parts use its time)
         self.selected = set()                       # indices of parts that will be cut
         self.out_root = str(Path.home() / "Videos" / "MovieCutterExports")
@@ -65,14 +67,13 @@ class App(tk.Tk):
         self.range_var = tk.StringVar()
         self.trim_start, self.trim_end = tk.StringVar(), tk.StringVar()     # "1:30" / "90", empty = start / end
         self.speed = tk.StringVar(value="1.0x")
-        self.join_where = tk.StringVar(value="after")
         self.minutes.trace_add("write", lambda *a: self.refresh_parts())
 
         apply_styles(self)
         self._build()
         for v in (self.sub_delay, self.sub_sync):
             v.trace_add("write", self._sub_timing_changed)
-        for v in (self.trim_start, self.trim_end, self.speed, self.join_where):
+        for v in (self.trim_start, self.trim_end, self.speed):
             v.trace_add("write", self._edit_changed)
         self.rebuild_layout()
         if not self.ffmpeg or not self.ffprobe:
@@ -136,7 +137,7 @@ class App(tk.Tk):
         self.vinfo.pack(anchor="w", pady=(6, 0))
 
         # TRIM / SPEED / JOIN
-        self.section("TRIM  \u00b7  SPEED  \u00b7  JOIN")
+        self.section("TRIM  \u00b7  SPEED  \u00b7  CLIPS")
         g = ttk.Frame(self.sbody, style="Panel.TFrame"); g.pack(fill="x")
         g.columnconfigure(1, weight=1); g.columnconfigure(3, weight=1)
         ttk.Label(g, text="Trim  start", style="Panel.TLabel").grid(row=0, column=0, sticky="w", pady=3, padx=(0, 8))
@@ -147,13 +148,13 @@ class App(tk.Tk):
         ttk.Combobox(g, textvariable=self.speed, values=SPEEDS, width=8).grid(row=1, column=1, columnspan=3,
                                                                              sticky="ew", pady=3)
         row = ttk.Frame(self.sbody, style="Panel.TFrame"); row.pack(fill="x", pady=(6, 0))
-        ttk.Button(row, text="Join a 2nd clip\u2026", command=self.choose_join).pack(side="left", fill="x", expand=True)
-        ttk.Button(row, text="\u2715", style="Chip.TButton", width=3, command=self.clear_join).pack(side="left", padx=(6, 0))
-        row = ttk.Frame(self.sbody, style="Panel.TFrame"); row.pack(fill="x", pady=(4, 0))
-        ttk.Radiobutton(row, text="After the film (outro)", value="after", variable=self.join_where,
-                        style="Panel.TRadiobutton").pack(side="left")
-        ttk.Radiobutton(row, text="Before (intro)", value="before", variable=self.join_where,
-                        style="Panel.TRadiobutton").pack(side="left", padx=(12, 0))
+        ttk.Button(row, text="+ Add clips\u2026", command=self.add_clips).pack(side="left", fill="x", expand=True)
+        for txt, cmd in (("\u25c0", lambda: self.move_clip(-1)), ("\u25b6", lambda: self.move_clip(1)),
+                         ("\u2715", self.remove_clip)):
+            ttk.Button(row, text=txt, style="Chip.TButton", width=3, command=cmd).pack(side="left", padx=(6, 0))
+        ttk.Label(self.sbody, text="Clips play left to right in the Clips lane (drag to reorder). "
+                                   "Originals are never changed.", style="Muted.TLabel",
+                  wraplength=self.px(330)).pack(anchor="w", pady=(6, 0))
         self.edit_info = ttk.Label(self.sbody, text="", style="Muted.TLabel", wraplength=self.px(330))
         self.edit_info.pack(anchor="w", pady=(6, 0))
 
@@ -232,8 +233,14 @@ class App(tk.Tk):
         self.summary = tk.StringVar(value="Choose a video to start")
         ttk.Label(head, textvariable=self.summary, style="Info.TLabel").pack(side="right")
 
+        self.cliplane = tk.Canvas(ws, height=34, bg=PANEL, highlightthickness=0, cursor="hand2")
+        self.cliplane.pack(fill="x", pady=(10, 0))
+        self.cliplane.bind("<Configure>", lambda e: self.draw_clips())
+        self.cliplane.bind("<Button-1>", self._clip_down)
+        self.cliplane.bind("<B1-Motion>", self._clip_move)
+        self.cliplane.bind("<ButtonRelease-1>", self._clip_up)
         self.timeline = tk.Canvas(ws, height=70, bg=PANEL, highlightthickness=0, cursor="hand2")
-        self.timeline.pack(fill="x", pady=(10, 4))
+        self.timeline.pack(fill="x", pady=(2, 4))
         self.timeline.bind("<Configure>", lambda e: self.draw())
         self.timeline.bind("<Button-1>", self._timeline_click)
         ttk.Label(ws, text="Click a block (or a row below) to include / skip that part.",
@@ -323,6 +330,12 @@ class App(tk.Tk):
         except Exception as e:
             messagebox.showerror("Cannot read video", str(e)); return
         self.video, self.main_info = p, info
+        main = MediaItem(p, info.duration, info.has_audio, main=True)
+        k = next((k for k, it in enumerate(self.media) if it.main), None)
+        if k is None:
+            self.media.insert(0, main)
+        else:
+            self.media[k] = main                                   # new film keeps the joined clips around it
         self.vinfo.config(text=f"{Path(p).name}\n{fmt(info.duration)}  •  {info.width}×{info.height}")
         self.layout = None
         self._loading_edit = True
@@ -332,29 +345,51 @@ class App(tk.Tk):
         self.status.set("Video loaded.")
         self.refresh_parts()
 
-    # ---- trim / speed / join -> timeline.Layout (parts are in its output time) ----
-    def choose_join(self):
+    # ---- trim / speed / clips -> timeline.Layout (parts are in its output time) ----
+    def add_clips(self):
+        """Add one or more clips; they go after the selected clip (or at the end)."""
         if not self.ffprobe:
             return self.warn_ffmpeg()
-        p = filedialog.askopenfilename(title="Clip to join (intro / outro / second part)",
+        if not self.main_info:
+            messagebox.showinfo("Add clips", "Choose the film first, then add clips to join to it."); return
+        paths = filedialog.askopenfilenames(title="Clips to join (intro / outro / more parts)",
             filetypes=[("Video files", "*.mp4 *.mov *.mkv *.avi *.webm *.m4v"), ("All files", "*.*")])
-        if not p:
-            return
-        try:
-            self.join_info = probe(self.ffprobe, p)
-        except Exception as e:
-            messagebox.showerror("Cannot read video", str(e)); return
-        self.join_path = p
+        pos = (self.clip_sel + 1) if self.clip_sel is not None else len(self.media)
+        for p in paths:
+            try:
+                info = probe(self.ffprobe, p)
+            except Exception as e:
+                messagebox.showerror("Cannot read video", f"{Path(p).name}\n\n{e}"); continue
+            if info.duration <= 0.1:
+                messagebox.showinfo("Add clips", f"{Path(p).name} is too short to join."); continue
+            self.media.insert(pos, MediaItem(p, info.duration, info.has_audio))
+            self.clip_sel, pos = pos, pos + 1
+        if paths:
+            self._edit_changed()
+
+    def remove_clip(self):
+        k = self.clip_sel
+        if k is None or not (0 <= k < len(self.media)):
+            messagebox.showinfo("Remove clip", "Click a clip in the Clips lane first."); return
+        if self.media[k].main:
+            messagebox.showinfo("Remove clip", "That is the main film - choose another video instead."); return
+        self.media.pop(k)
+        self.clip_sel = None
         self._edit_changed()
 
-    def clear_join(self):
-        self.join_path, self.join_info = "", None
+    def move_clip(self, delta):
+        k = self.clip_sel
+        if k is None or not (0 <= k + delta < len(self.media)):
+            return
+        self.media = move_item(self.media, k, k + delta)
+        self.clip_sel = k + delta
         self._edit_changed()
 
     def reset_edit(self):
         self._loading_edit = True
         self.trim_start.set(""); self.trim_end.set(""); self.speed.set("1.0x")
-        self.join_path, self.join_info = "", None
+        self.media, self.clip_sel = [], None
+        self.design.video_start = self.design.video_end = 0.0     # the Video track window is baked in too
         self._loading_edit = False
 
     def rebuild_layout(self):
@@ -368,15 +403,12 @@ class App(tk.Tk):
         try:
             a, b = parse_time(self.trim_start.get()), parse_time(self.trim_end.get())
             spd = parse_speed(self.speed.get())
-            j = self.join_info
-            lay = make_layout(self.video, i.duration, trim_start=a, trim_end=b, speed=spd,
-                              join_path=self.join_path if j else "", join_dur=j.duration if j else 0.0,
-                              join_before=self.join_where.get() == "before", main_audio=i.has_audio,
-                              join_audio=j.has_audio if j else True, size=(i.width, i.height), fps=i.fps)
+            lay = make_sequence(self.media, trim_start=a, trim_end=b, speed=spd, size=(i.width, i.height), fps=i.fps)
         except ValueError as e:
             self.edit_info.config(text="\u26a0 " + str(e), foreground="#f59e0b")
             if self.layout is None:                                   # keep something usable
-                self.layout = make_layout(self.video, i.duration, size=(i.width, i.height), fps=i.fps)
+                self.layout = make_sequence([MediaItem(self.video, i.duration, i.has_audio, main=True)],
+                                            size=(i.width, i.height), fps=i.fps)
                 self.duration = self.layout.duration
             return str(e)
         self.layout, self.duration = lay, lay.duration
@@ -384,9 +416,8 @@ class App(tk.Tk):
         bits = [f"film {fmt(main.start)}\u2013{fmt(main.end)}"]
         if spd != 1.0:
             bits.append(f"{spd:g}x speed")
-        if j:
-            bits.append(f"{'intro' if self.join_where.get() == 'before' else 'outro'}: {Path(self.join_path).name} "
-                        f"({fmt(j.duration)})")
+        if len(self.media) > 1:
+            bits.append(f"{len(self.media)} clips joined")
         self.edit_info.config(text=f"Result {fmt(lay.duration)}  \u00b7  " + "  \u00b7  ".join(bits), foreground="")
         return None
 
@@ -396,6 +427,76 @@ class App(tk.Tk):
         self.rebuild_layout()
         if self.main_info:
             self.refresh_parts()
+        self.draw_clips()
+
+    # ---- Clips lane (above the parts timeline): click = select, drag = reorder ----
+    def _clip_blocks(self):
+        """[(index, x0, x1)] of the clip blocks in the lane (output-time widths, so speed / trim show)."""
+        lay, w = self.layout, max(1, self.cliplane.winfo_width())
+        if lay is None or not self.duration or len(lay.clips) != len(self.media):
+            return []
+        return [(k, w * o0 / self.duration, w * o1 / self.duration) for k, (_, o0, o1) in enumerate(lay.spans())]
+
+    def _clip_at(self, x):
+        for k, x0, x1 in self._clip_blocks():
+            if x0 <= x <= x1:
+                return k
+        return None
+
+    def _drop_index(self, x, src):
+        """Where the dragged clip lands: number of other clips whose centre is left of x."""
+        return sum(1 for k, x0, x1 in self._clip_blocks() if k != src and (x0 + x1) / 2 < x)
+
+    def draw_clips(self):
+        c = self.cliplane; c.delete("all")
+        blocks = self._clip_blocks()
+        if not blocks:
+            c.create_text(8, 17, anchor="w", text="Clips  \u00b7  choose a video, then + Add clips\u2026 to join more",
+                          fill=MUTED, font=("Segoe UI", 9))
+            return
+        h = c.winfo_height()
+        for k, x0, x1 in blocks:
+            it = self.media[k]
+            sel = k == self.clip_sel
+            c.create_rectangle(x0 + 1, 3, x1 - 1, h - 3, fill="#3a4a5c" if it.main else "#1f7a8c",
+                               outline="white" if sel else PANEL2, width=2 if sel else 1)
+            label = ("\u25b6 " if it.main else "") + Path(it.path).name
+            room = int((x1 - x0 - 10) / 7)                            # ~7px per character at 9pt
+            if room >= 3:
+                c.create_text(x0 + 6, h / 2, anchor="w", fill="white", font=("Segoe UI", 9),
+                              text=label if len(label) <= room else label[:max(1, room - 1)] + "\u2026")
+        d = self._clip_drag
+        if d and d.get("moved"):
+            dst = self._drop_index(d["x"], d["src"])
+            others = [b for b in blocks if b[0] != d["src"]]
+            x = others[dst - 1][2] if dst > 0 and others else (others[0][1] if others else 0)
+            c.create_line(x, 0, x, h, fill="#ff4d5e", width=3)
+
+    def _clip_down(self, e):
+        k = self._clip_at(e.x)
+        self.clip_sel = k
+        self._clip_drag = dict(src=k, x=e.x, x0=e.x, moved=False) if k is not None else None
+        self.draw_clips()
+
+    def _clip_move(self, e):
+        d = self._clip_drag
+        if not d:
+            return
+        d["x"] = e.x
+        if abs(e.x - d["x0"]) > 6:
+            d["moved"] = True
+        self.draw_clips()
+
+    def _clip_up(self, e):
+        d, self._clip_drag = self._clip_drag, None
+        if d and d["moved"] and len(self.media) > 1:
+            dst = self._drop_index(e.x, d["src"])
+            if dst != d["src"]:
+                self.media = move_item(self.media, d["src"], dst)
+                self.clip_sel = dst
+                self._edit_changed()
+                return
+        self.draw_clips()
 
     def choose_sub(self):
         p = filedialog.askopenfilename(filetypes=[("Subtitles", "*.srt"), ("All files", "*.*")])
@@ -557,6 +658,7 @@ class App(tk.Tk):
                 self.toggle(i); return
 
     def draw(self):
+        self.draw_clips()
         c = self.timeline; c.delete("all")
         if not self.parts or not self.duration:
             c.create_text(c.winfo_width() / 2, 35, text="Timeline appears here", fill=MUTED, font=("Segoe UI", 10))

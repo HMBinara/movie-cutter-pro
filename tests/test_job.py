@@ -121,6 +121,26 @@ class SaveClipTests(unittest.TestCase):
         self.assertEqual(c[c.index("-ss") + 1], "20.000")
         self.assertIn("copy", c)                                       # stream copy still allowed
 
+    def test_video_track_window_cuts_each_part(self):
+        from app.subtitles import Cue, parse_srt
+        d = Design(); d.video_start, d.video_end = 2, 8                     # keep 2..8 s of every part
+        o = job.JobOptions("ffmpeg", self.src, [(0, 10), (10, 20)], self.dir.name, quality=opts(self.src).quality,
+                           design=d, cues=[Cue(3, 4, "in"), Cue(12.5, 13, "two"), Cue(19, 19.5, "cut")],
+                           sub_mode="srt")
+        with mock.patch.object(job.ffmpeg_tools, "run_ffmpeg", side_effect=self.fake_ok):
+            job.run_job(o, JobControl(), lambda p, t: None, lambda t: None)
+        c1, c2 = self.cmds
+        self.assertEqual((c1[c1.index("-ss") + 1], c1[c1.index("-t") + 1]), ("2.000", "6.000"))
+        self.assertEqual(c2[c2.index("-ss") + 1], "12.000")
+        self.assertEqual([(c.text, c.start) for c in parse_srt(os.path.join(self.dir.name, "Part_01.srt"))],
+                         [("in", 1.0)])
+        self.assertEqual([c.text for c in parse_srt(os.path.join(self.dir.name, "Part_02.srt"))], ["two"])
+        self.cmds.clear()                                                     # no design -> whole part as before
+        o2 = job.JobOptions("ffmpeg", self.src, [(0, 10)], self.dir.name, quality=o.quality)
+        with mock.patch.object(job.ffmpeg_tools, "run_ffmpeg", side_effect=self.fake_ok):
+            job.run_job(o2, JobControl(), lambda p, t: None, lambda t: None)
+        self.assertEqual(self.cmds[0][self.cmds[0].index("-t") + 1], "10.000")
+
     def test_missing_join_clip(self):
         from app.timeline import make_layout
         lay = make_layout(self.src, 60, join_path=os.path.join(self.dir.name, "gone.mp4"), join_dur=5)

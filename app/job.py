@@ -6,7 +6,7 @@ from pathlib import Path
 from . import ffmpeg_tools
 from .ffmpeg_tools import build_command, subtitle_filter, JobControl
 from .subtitles import adjust_cues, cut_cues, write_srt
-from .design import build_graph
+from .design import build_graph, video_window
 from .timeline import build_program, layout_cues
 
 
@@ -81,6 +81,10 @@ def _export_part(o: JobOptions, i: int, out: str, work: str, ctl: JobControl, fr
     Returns (rc, tail, encoder_used). srt_path = where to write the .srt in "srt" subtitle mode."""
     video = os.path.normpath(o.video)
     s, e = o.parts[i]
+    offset = 0.0
+    if o.design and o.mode == "accurate":            # Video track bar: keep only its window of the part
+        a, b = video_window(o.design, e - s)
+        s, e, offset = s + a, s + b, a
     dur = e - s
     srt_name = f"Part_{i + 1:02d}.srt"
 
@@ -108,7 +112,7 @@ def _export_part(o: JobOptions, i: int, out: str, work: str, ctl: JobControl, fr
     if o.design and o.mode == "accurate":
         sub = subtitle_filter(burn_name, o.sub_font, o.sub_size) if burn_name else None
         kw = dict(vin=program.vlabel, img_base=program.n_inputs) if program else {}
-        graph = build_graph(o.design, i, len(o.parts), work, sub_filter=sub, **kw)
+        graph = build_graph(o.design, i, len(o.parts), work, sub_filter=sub, t_offset=offset, **kw)
 
     def attempt(enc):
         cmd = build_command(o.ffmpeg, video, src_start, dur, out, mode=o.mode, quality=o.quality, encoder=enc,
