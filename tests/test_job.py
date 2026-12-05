@@ -68,6 +68,45 @@ class SaveClipTests(unittest.TestCase):
             self.assertEqual(f.read(), "ORIGINAL")
         self.assertEqual(self.files(), ["clip.mp4"])
 
+    def test_protect_source_refuses_original(self):
+        with self.assertRaises(RuntimeError):
+            job.export_single_clip(opts(self.src), 0, self.src, JobControl(), lambda p, t: None, lambda t: None,
+                                   protect_source=True)
+        with open(self.src) as f:
+            self.assertEqual(f.read(), "ORIGINAL")
+        self.assertEqual(self.files(), ["clip.mp4"])
+
+    def test_design_clip_part_label(self):
+        """A Design-tab clip (2nd of 5 uploaded) uses part_label / part_total for {part} / {total}."""
+        o = opts(self.src, design=Design())
+        o.part_label, o.part_total = 1, 5
+        with mock.patch.object(job, "build_graph", wraps=job.build_graph) as bg:
+            self.run_export(o, os.path.join(self.dir.name, "x.mp4"), self.fake_ok)
+        self.assertEqual(bg.call_args[0][1:3], (1, 5))
+        o2 = opts(self.src, design=Design())                             # default: real part index / count
+        with mock.patch.object(job, "build_graph", wraps=job.build_graph) as bg:
+            self.run_export(o2, os.path.join(self.dir.name, "y.mp4"), self.fake_ok)
+        self.assertEqual(bg.call_args[0][1:3], (0, 1))
+
+    def test_timeline_export_never_writes_a_clip(self):
+        """Save Copy of a placed-clips timeline may not overwrite ANY of its clips (not only the first)."""
+        from app.timeline import MediaItem, join_clips
+        other = os.path.join(self.dir.name, "other.mp4")
+        with open(other, "w") as f:
+            f.write("ORIGINAL2")
+        lay = join_clips([MediaItem(self.src, 10), MediaItem(other, 5)])
+        o = opts(self.src, design=Design(), parts=((0, lay.duration),))
+        o.layout = lay
+        for target in (self.src, other):
+            with self.assertRaises(RuntimeError):
+                job.export_single_clip(o, 0, target, JobControl(), lambda p, t: None, lambda t: None,
+                                       protect_source=True)
+        out = os.path.join(self.dir.name, "timeline_edited.mp4")
+        self.assertEqual(self.run_export(o, out, self.fake_ok), "done")
+        self.assertIn("concat=n=2:v=1:a=1[pv][pa]", " ".join(self.cmds[-1]))
+        with open(other) as f:
+            self.assertEqual(f.read(), "ORIGINAL2")
+
     def test_design_forces_accurate(self):
         o = opts(self.src, design=Design(), mode="fast")
         self.run_export(o, os.path.join(self.dir.name, "x.mp4"), self.fake_ok)

@@ -1,0 +1,33 @@
+/* Movie Cutter Pro - design tokens for the dark studio UI.
+   Tk has no CSS engine: frontend/theme.py reads the custom properties below (stdlib only) and
+   app/config.py + frontend/styles.py turn them into Tk colours / ttk styles.
+   Change a value here and restart the app. Missing / broken values fall back to theme.DEFAULTS. */
+
+:root {
+  /* surfaces (darkest -> most raised) */
+  --bg: #0e1016;            /* app background, monitor, track lanes */
+  --surface: #151821;       /* left rail, drawers, cards, footer */
+  --surface-2: #1c2030;     /* inputs, chips, list boxes */
+  --surface-3: #252a3c;     /* hover */
+  --border: #262b3a;        /* hairlines, card outlines */
+
+  /* text */
+  --text: #e7e9f2;
+  --muted: #8a90a6;
+  --dim: #343a4e;           /* unselected part blocks */
+
+  /* accent (active states + primary actions) */
+  --accent: #7468f2;
+  --accent-hover: #8d82ff;
+  --accent-soft: #24214a;   /* active rail item background */
+  --accent-disabled: #353163;
+  --warning: #f5a524;
+
+  /* type */
+  --font: "Segoe UI";
+  --font-mono: "Consolas";
+
+  /* layout (pixels at 100% Windows scaling) */
+  --rail-width: 78px;
+  --drawer-width: 340px;
+}

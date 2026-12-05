@@ -22,7 +22,10 @@ Read `PROJECT_SUMMARY.md` first (what the app does, layout, data flow). This fil
    avoids quoting bugs and keeps Sinhala safe. ffmpeg runs with `cwd=` the temp work dir so those are relative names.
 6. The preview and the export must use the same `build_graph()`. Do not create a second rendering path.
 7. Part numbers in file names are the real part numbers (`Part_%02d`), even when only some parts are selected.
-8. Keep the dark theme: colours come from `config.py`, ttk styles from `ui/styles.py`.
+8. Keep the dark theme: colour / font / size tokens live in `frontend/style.css` (read by `frontend/theme.py`,
+   exposed as `config.py` constants), ttk styles in `frontend/styles.py`, rail / drawers / scroll frames in
+   `frontend/widgets.py` (`app/ui/styles.py` and `app/ui/widgets.py` only re-export them). No helper-text labels
+   under controls: keep panels clean.
 9. Mouse/keyboard geometry in the Design tab works in **output pixels** (canvas W×H); the preview scale is
    `pv_scale = preview_width / canvas_width`. Position formulas must match ffmpeg:
    `x = (W - w) * X / 100`, `y = (H - h) * Y / 100` (same for text with `text_w / text_h`).

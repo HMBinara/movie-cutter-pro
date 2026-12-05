@@ -1,20 +1,25 @@
 """Multi-track timeline (CapCut style): one row per layer, a rounded clip bar = when the layer is visible in each part.
 Click a row to select, drag a clip to move it, drag its edges to trim start / end, click the ruler to move the playhead.
-Row 0 is the Video: its bar = the part of every part that is exported (design.video_start / video_end, through
+Row 1 is the Video: its bar = the part of every part that is exported (design.video_start / video_end, through
 the tab's _VideoTarget which has .start / .end like a layer); time outside it is shaded.
+Row 0 is "Clips" (Design tab clip timeline): the placed clips as blocks; drag a block left / right to put it
+before / after another clip (an insertion line shows where), or drop a clip from the clip list onto the timeline.
 The canvas has a fixed height and scrolls vertically; the ruler stays pinned at the top.
 All row maths uses canvas y (canvasy(e.y)); the ruler is hit-tested with window y (e.y < HEAD_H)."""
 import tkinter as tk
 import tkinter.font as tkfont
-from ..config import BG, PANEL, PANEL2, BORDER, TEXT, MUTED
+from ..config import BG, PANEL, PANEL2, BORDER, TEXT, MUTED, FONT
 from ..design import video_window
+from ..timeline import sequence_spans, drop_index, drop_time
 
 ROW_H, HEAD_H, LABEL_W, PAD = 32, 22, 140, 14
 BAR_PAD = 5                                   # gap between a clip bar and its row edges
-LANE_SEL = "#20202c"                          # selected row background (accent stripe on its left edge)
-KIND_COLOR = {"video": "#3a4a5c", "image": "#1f7a8c", "text": "#6a4fd6"}
-KIND_ICON = {"video": "▶", "image": "▣", "text": "T"}
+LANE_SEL = "#1a1e2b"                          # selected row background (accent stripe on its left edge)
+KIND_COLOR = {"clips": "#8a5a14", "video": "#3a4a5c", "image": "#1f7a8c", "text": "#6a4fd6"}
+KIND_ICON = {"clips": "≡", "video": "▶", "image": "▣", "text": "T"}
 PLAYHEAD = "#ff4d5e"
+DROP = "#22d3ee"                              # insertion line while a clip is dragged / dropped
+FIRST_LAYER_ROW = 2                           # rows: 0 Clips, 1 Video, 2.. layers
 TICK_STEPS = (1, 2, 5, 10, 15, 30, 60, 120, 300, 600, 900, 1800, 3600)
 WHEEL_PX = 30                                 # pixels per mouse-wheel notch
 
@@ -35,8 +40,9 @@ class TrackTimeline(tk.Canvas):
         self.tab = tab
         self.T = 60.0
         self._drag = None
-        self._font = tkfont.Font(family="Segoe UI", size=9)
-        self._small = tkfont.Font(family="Segoe UI", size=8)
+        self._drop = None                     # (dst, src) while a clip is dragged over the Clips row
+        self._font = tkfont.Font(family=FONT, size=9)
+        self._small = tkfont.Font(family=FONT, size=8)
         self.bind("<Configure>", lambda e: self.redraw())
         self.bind("<Button-1>", self._down)
         self.bind("<B1-Motion>", self._move)
@@ -107,25 +113,26 @@ class TrackTimeline(tk.Canvas):
         d = self.tab.design
         self.T = max(1.0, self.tab.part_duration())
         w = self.winfo_width()
-        rows = len(d.layers) + 1
+        rows = len(d.layers) + FIRST_LAYER_ROW
         bottom = HEAD_H + rows * ROW_H + 6
         self.config(scrollregion=(0, 0, w, bottom))
         # label column background + divider
         self.create_rectangle(0, 0, LABEL_W - 1, bottom + 2000, fill=PANEL, outline="")
         self.create_line(LABEL_W - 1, 0, LABEL_W - 1, bottom + 2000, fill=BORDER)
-        part = self.tab._idx() + 1 if hasattr(self.tab, "_idx") else 1
+        bar = self.tab.video_label() if hasattr(self.tab, "video_label") else "Part 1"   # clip name or Part N
         vs, ve = video_window(d, self.T)
-        self._row(0, "video", "Video", f"Part {part}", vs, ve, selected=getattr(self.tab, "video_on", False),
+        self._draw_seq()
+        self._row(1, "video", "Video", bar, vs, ve, selected=getattr(self.tab, "video_on", False),
                   open_end=(d.video_end <= d.video_start))
-        self._clip_marks(vs, ve)
-        for i, l in enumerate(d.layers, 1):
+        for i, l in enumerate(d.layers, FIRST_LAYER_ROW):
             s, e = self._span(l)
-            self._row(i, l.kind, l.name, l.name, s, e, selected=(l.id == self.tab.sel and not getattr(self.tab, 'video_on', False)),
+            self._row(i, l.kind, l.name, l.name, s, e, selected=(l.id == self.tab.sel and not getattr(self.tab, 'video_on', False)
+                                                         and getattr(self.tab, 'seq_sel', None) is None),
                       open_end=(l.end <= l.start))
         # shade the time that is NOT exported (outside the Video bar)
         for a, b in ((0.0, vs), (ve, self.T)):
             if b - a > 0.01:
-                self.create_rectangle(self.t2x(a), HEAD_H, self.t2x(b), bottom, fill="#000000", outline="",
+                self.create_rectangle(self.t2x(a), HEAD_H + ROW_H, self.t2x(b), bottom, fill="#000000", outline="",
                                       stipple="gray50")
         # playhead line through all rows
         x = self.t2x(self.tab.cur_time)
@@ -161,31 +168,73 @@ class TrackTimeline(tk.Canvas):
         self.create_text(x0 + 8 + (4 if selected else 0), cy, text=self._fit(bar_text, self._font, room),
                          anchor="w", fill="white", font=self._font)
         if open_end and row:
-            self.create_text(x1 - 4, cy, text="›", fill="white", anchor="e", font=("Segoe UI", 10, "bold"))
+            self.create_text(x1 - 4, cy, text="›", fill="white", anchor="e", font=(FONT, 10, "bold"))
         if selected:                                          # trim grips
             for gx in (x0 + 3, x1 - 3):
                 self.create_line(gx, y0 + 6, gx, y1 - 6, fill="white", width=2)
 
-    def _clip_marks(self, vs, ve):
-        """Joined clips (Cut tab clip list) inside this part: a divider + the clip name on the Video bar."""
-        app = self.tab.app
-        lay = getattr(app, "layout", None)
-        if lay is None or len(lay.clips) < 2 or not app.parts:
-            return
-        a, b = app.parts[min(self.tab._idx(), len(app.parts) - 1)]
-        pieces = lay.pieces(a, b)
-        if len(pieces) < 2:
-            return
-        top = HEAD_H + BAR_PAD
-        for k, (clip, r0, r1) in enumerate(pieces):
-            x0, x1 = self.t2x(max(r0, vs)), self.t2x(min(r1, ve))
-            if k:
-                self.create_line(self.t2x(r0), top + 2, self.t2x(r0), top + ROW_H - 2 * BAR_PAD - 2, fill="white",
-                                 width=2)
-            name = clip.path.replace("\\", "/").rsplit("/", 1)[-1]
-            if x1 - x0 > 40 and k:
-                self.create_text(x0 + 6, top + (ROW_H - 2 * BAR_PAD) / 2, anchor="w", fill="#cfe6ff",
-                                 text=self._fit(name, self._small, x1 - x0 - 12), font=self._small)
+    # ----- Clips row (Design tab clip timeline) -----
+    def _seq(self):
+        """Placed clips - only while the tab shows the clip timeline (not the film's / cut parts)."""
+        mode = getattr(self.tab, "mode", lambda: "timeline")()
+        return list(getattr(self.tab, "seq", []) or []) if mode == "timeline" else []
+
+    def _seq_blocks(self):
+        """[(index, x0, x1)] of the placed clips."""
+        return [(k, self.t2x(a), self.t2x(b)) for k, (a, b) in enumerate(sequence_spans(self._seq()))]
+
+    def _seq_at(self, x):
+        return next((k for k, x0, x1 in self._seq_blocks() if x0 <= x <= x1), None)
+
+    def _draw_seq(self):
+        top, w = HEAD_H, self.winfo_width()
+        cy = top + ROW_H / 2
+        color = KIND_COLOR["clips"]
+        self.create_line(LABEL_W, top + ROW_H - 0.5, w, top + ROW_H - 0.5, fill=PANEL)
+        self._rrect(8, cy - 8, 24, cy + 8, 4, fill=color, outline="")
+        self.create_text(16, cy, text=KIND_ICON["clips"], fill="white", font=self._small)
+        self.create_text(32, cy, text="Clips", anchor="w", fill="#b4b4c4", font=self._font)
+        seq = self._seq()
+        y0, y1 = top + BAR_PAD, top + ROW_H - BAR_PAD
+        if not seq:
+            self.create_rectangle(LABEL_W + 4, y0, w - PAD, y1, outline=BORDER, dash=(3, 3))
+            self.create_text(LABEL_W + 12, cy, anchor="w", fill=MUTED, font=self._small,
+                             text="Drag clips here from the CLIPS list (or double-click one)")
+        sel = getattr(self.tab, "seq_sel", None)
+        src = self._drop[1] if self._drop else None
+        for k, x0, x1 in self._seq_blocks():
+            on = k == sel
+            fill = _lighter(color, 0.15) if k != src else PANEL2
+            self._rrect(x0 + 1, y0, x1 - 1, y1, 5, fill=fill, outline="white" if on else _lighter(color, 0.3),
+                        width=2 if on else 1)
+            name = f"{k + 1}  " + seq[k].path.replace("\\", "/").rsplit("/", 1)[-1]
+            dur = mmss(seq[k].duration)
+            room = x1 - x0 - 14
+            if room > self._small.measure(dur) + 50:
+                self.create_text(x1 - 7, cy, text=dur, anchor="e", fill=_lighter(color, 0.7), font=self._small)
+                room -= self._small.measure(dur) + 8
+            self.create_text(x0 + 7, cy, anchor="w", fill="white", font=self._small,
+                             text=self._fit(name, self._small, room))
+        if self._drop:                                       # insertion line: where the clip will land
+            t = drop_time([it.duration for it in seq], *self._drop) if seq else 0.0
+            x = self.t2x(t)
+            self.create_line(x, top + 1, x, top + ROW_H - 1, fill=DROP, width=3)
+            self.create_polygon(x - 6, top + 1, x + 6, top + 1, x, top + 7, fill=DROP, outline="")
+
+    def drop_hover(self, x_root, y_root):
+        """A clip from the clip list is dragged at screen point (x_root, y_root): show the insertion line and
+        return its index in the timeline, or None when the pointer is not over the timeline. (None, None) clears."""
+        index = None
+        if x_root is not None:
+            x, y = x_root - self.winfo_rootx(), y_root - self.winfo_rooty()
+            if 0 <= x <= self.winfo_width() and 0 <= y <= self.winfo_height():
+                index = drop_index([it.duration for it in self._seq()], self.x2t(x)) if x >= LABEL_W \
+                    else 0
+        new = (index, None) if index is not None else None
+        if new != self._drop:
+            self._drop = new
+            self.redraw()
+        return index
 
     def _draw_ruler(self):
         """Time ruler drawn at the current scroll offset, so it never scrolls away."""
@@ -220,10 +269,11 @@ class TrackTimeline(tk.Canvas):
     def _row_layer(self, cy):
         """The layer on this row, or the tab's video target for row 0 (None if there is no such row)."""
         row = int((cy - HEAD_H) // ROW_H)
-        if row == 0 and cy >= HEAD_H:
+        if row == 1:
             return getattr(self.tab, "vtarget", None)
         layers = self.tab.design.layers
-        return layers[row - 1] if 1 <= row <= len(layers) else None
+        k = row - FIRST_LAYER_ROW
+        return layers[k] if 0 <= k < len(layers) else None
 
     def _zone(self, layer, x):
         s, e = self._span(layer)
@@ -241,7 +291,10 @@ class TrackTimeline(tk.Canvas):
             return
         if e.y < HEAD_H:
             self.config(cursor="hand2" if e.x >= LABEL_W else ""); return
-        l = self._row_layer(self.canvasy(e.y))
+        cy = self.canvasy(e.y)
+        if HEAD_H <= cy < HEAD_H + ROW_H:                 # Clips row
+            self.config(cursor="hand2" if self._seq_at(e.x) is not None else ""); return
+        l = self._row_layer(cy)
         z = self._zone(l, e.x) if l and e.x >= LABEL_W else None
         self.config(cursor={"start": "sb_h_double_arrow", "end": "sb_h_double_arrow", "move": "fleur"}.get(z, ""))
 
@@ -251,6 +304,12 @@ class TrackTimeline(tk.Canvas):
             self.tab.set_time(self.x2t(e.x), quick=True)
             return
         cy = self.canvasy(e.y)
+        if HEAD_H <= cy < HEAD_H + ROW_H:                 # Clips row -> select a block, maybe drag it
+            k = self._seq_at(e.x)
+            if k is not None:
+                self.tab.select_seq(k)
+                self._drag = ("seq", k, e.x)
+            return
         layer = self._row_layer(cy)
         if not layer:
             return
@@ -269,6 +328,12 @@ class TrackTimeline(tk.Canvas):
         if self._drag[0] == "scrub":
             self.tab.set_time(self.x2t(e.x), quick=True)
             return
+        if self._drag[0] == "seq":
+            _, src, x0 = self._drag
+            if self._drop or abs(e.x - x0) > 6:
+                self._drop = (drop_index([it.duration for it in self._seq()], self.x2t(e.x), src), src)
+                self.redraw()
+            return
         zone, l, s0, e0, rawend0, t0 = self._drag
         t = self._snap(self.x2t(e.x))
         if zone == "start":
@@ -285,7 +350,12 @@ class TrackTimeline(tk.Canvas):
         self.tab.times_changed(l)
 
     def _up(self, _e):
-        was = self._drag
-        self._drag = None
+        was, drop = self._drag, self._drop
+        self._drag = self._drop = None
+        if was and was[0] == "seq":
+            if drop:
+                self.tab.move_seq(drop[1], drop[0])       # before / after the other clips
+            self.redraw()
+            return
         if was and was[0] != "scrub":
             self.tab.schedule_preview(0)

@@ -126,11 +126,15 @@ class Layout:
 
 @dataclass
 class MediaItem:
-    """One file in the clip list (Cut tab). Exactly one item is the main film (gets the trim + subtitles)."""
+    """One file in the clip list. Cut tab: exactly one item is the main film (gets the trim + subtitles).
+    Design tab timeline: whole clips (width / height / fps from ffprobe, 0 = unknown)."""
     path: str
     duration: float
     has_audio: bool = True
     main: bool = False
+    width: int = 0
+    height: int = 0
+    fps: float = 0.0
 
 
 def move_item(items, src, dst):
@@ -141,6 +145,74 @@ def move_item(items, src, dst):
     it = items.pop(src)
     items.insert(max(0, min(dst, len(items))), it)
     return items
+
+
+def insert_item(items, item, index):
+    """New list with item inserted at index (clamped)."""
+    items = list(items)
+    items.insert(max(0, min(index, len(items))), item)
+    return items
+
+
+# ----- Design tab timeline: whole clips placed one after another -----
+def sequence_duration(items) -> float:
+    """Length of the Design timeline = sum of the placed clips (independent of the Cut tab parts)."""
+    return sum(max(0.0, float(it.duration)) for it in items)
+
+
+def sequence_spans(items):
+    """[(start, end)] of every placed clip on the Design timeline, in play order."""
+    out, t = [], 0.0
+    for it in items:
+        d = max(0.0, float(it.duration))
+        out.append((t, t + d))
+        t += d
+    return out
+
+
+def drop_index(durations, t, src=None) -> int:
+    """Where a clip dropped at timeline time t lands = how many OTHER clips have their centre before t.
+    src = index of the clip being dragged (it does not count; the result is its index after removal, ready for
+    move_item); None = a new clip from the clip list (ready for insert_item)."""
+    n, start = 0, 0.0
+    for k, d in enumerate(durations):
+        if k != src and start + d / 2 < t:
+            n += 1
+        start += d
+    return n
+
+
+def drop_time(durations, dst, src=None) -> float:
+    """Timeline time (in the CURRENT order) of the insertion line for drop_index result dst."""
+    spans, t = [], 0.0
+    for k, d in enumerate(durations):
+        if k != src:
+            spans.append((t, t + d))
+        t += d
+    if not spans:
+        return 0.0
+    return spans[dst - 1][1] if dst > 0 else spans[0][0]
+
+
+def join_clips(items, fps=0.0) -> Layout:
+    """Layout that plays whole clips one after another (Design tab timeline). Different sizes are fitted
+    (letterboxed) to the biggest clip's size; fps 0 = the highest clip fps. Raises ValueError if empty."""
+    items = [it for it in items if it.duration > 0.1]
+    if not items:
+        raise ValueError("Place at least one clip on the timeline")
+    sized = [it for it in items if it.width > 0 and it.height > 0]
+    big = max(sized, key=lambda it: it.width * it.height) if sized else None
+    size = (big.width, big.height) if big else (1280, 720)
+    fps = fps or max((it.fps for it in items), default=0.0)
+    clips = [Clip(it.path, 0.0, float(it.duration), it.has_audio) for it in items]
+    return Layout(clips, 1.0, 0, (max(2, int(size[0]) // 2 * 2), max(2, int(size[1]) // 2 * 2)), fps)
+
+
+def fit_filter(size) -> str:
+    """Fit any clip into size W x H (keep aspect, black bars) - shared by the export join and the preview."""
+    W, H = size
+    return (f"scale={W}:{H}:force_original_aspect_ratio=decrease,pad={W}:{H}:(ow-iw)/2:(oh-ih)/2:color=black"
+            f",setsar=1")
 
 
 def make_sequence(items, *, trim_start=0.0, trim_end=0.0, speed=1.0, size=(1280, 720), fps=0.0) -> Layout:
@@ -207,8 +279,7 @@ def build_program(segs, speed, size, fps=0.0) -> Program:
         d = e - s
         inputs += ["-ss", f"{s:.3f}", "-t", f"{d:.3f}", "-i", clip.path]
         v = f"[{k}:v]setpts=(PTS-STARTPTS)/{speed:g}" if abs(speed - 1) > 1e-9 else f"[{k}:v]setpts=PTS-STARTPTS"
-        v += (f",scale={W}:{H}:force_original_aspect_ratio=decrease,pad={W}:{H}:(ow-iw)/2:(oh-ih)/2:color=black"
-              f",setsar=1")
+        v += "," + fit_filter((W, H))
         if fps and fps > 0:
             v += f",fps={fps:.6g}"
         chains.append(v + f"[v{k}]")

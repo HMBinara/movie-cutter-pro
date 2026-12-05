@@ -134,3 +134,23 @@ class DesignTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+class PreviewFitTests(unittest.TestCase):
+    def test_preview_fits_like_timeline_export(self):
+        """A joined clip timeline previews the frame fitted to the timeline size first (same as the export)."""
+        from unittest import mock
+        from app import design as dmod
+        cmds = []
+
+        def fake_run(cmd, **kw):
+            cmds.append(cmd)
+            open(cmd[-1], "w").close()
+            return mock.Mock(returncode=0, stderr="")
+        with tempfile.TemporaryDirectory() as t, mock.patch.object(dmod.subprocess, "run", side_effect=fake_run):
+            dmod.render_preview("ffmpeg", "", 0, Design(), 0, 1, os.path.join(t, "a.png"), fit=(1280, 720))
+            dmod.render_preview("ffmpeg", "", 0, Design(), 0, 1, os.path.join(t, "b.png"))
+        fc = [c[c.index("-filter_complex") + 1] for c in cmds]
+        self.assertTrue(fc[0].startswith("[0:v]scale=1280:720:force_original_aspect_ratio=decrease"))
+        self.assertIn("[fit]scale=", fc[0])
+        self.assertTrue(fc[1].startswith("[0:v]scale="))
+        self.assertNotIn("[fit]", fc[1])

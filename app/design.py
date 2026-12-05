@@ -1,8 +1,9 @@
 """Reel / upload design: a canvas, the video placed on it, and image + text layers.
 Builds the ffmpeg filter_complex used for both the live preview and the real export."""
 import json, os, re, sys, subprocess, tempfile
-from dataclasses import dataclass, field, asdict
+from dataclasses import dataclass, field, asdict, replace
 from .utils import NOWIN
+from .timeline import fit_filter
 
 CANVASES = {
     "9:16 Reel  1080x1920": (1080, 1920),
@@ -136,6 +137,45 @@ def resolve(design, layer, part_index, total):
         val = (val.replace("{part02}", f"{n:02d}").replace("{part}", str(n)).replace("{total}", str(total))
                   .replace("\\n", "\n"))
     return val
+
+
+# ----- part numbers: file names and "Part 1" style labels (pure, unit-tested) -----
+_PART_IN_NAME = re.compile(r"(?:^|[^a-z])(?:part|pt|ep|episode)[ _.\-]*0*(\d+)", re.I)
+_PART_LABEL = re.compile(r"\b(part|episode|ep|pt)(\.?[ _\-]*)(\d+)(?:(\s*(?:of|/)\s*)(\d+))?\b", re.I)
+
+
+def part_number_from_name(path):
+    """'Part_03.mp4' -> 3, 'film_part12_edited.mp4' -> 12, 'intro.mp4' -> None (1-based, from the file name)."""
+    m = _PART_IN_NAME.search(os.path.basename(path or ""))
+    return int(m.group(1)) if m and int(m.group(1)) > 0 else None
+
+
+def templatize_parts(text, part_index, total=None):
+    """Turn a typed label of THIS part into placeholders, so the template numbers every part by itself:
+    on part 1: 'Part 1' -> 'Part {part}', 'Episode 01' -> 'Episode {part02}', 'Part 1 of 3' -> 'Part {part} of {total}'.
+    Other numbers ('Part 2' typed on part 1) are left alone."""
+    n = part_index + 1
+
+    def sub(m):
+        word, sep, num, of, tot = m.groups()
+        if int(num) != n:
+            return m.group(0)
+        out = word + sep + ("{part02}" if len(num) >= 2 and num.startswith("0") else "{part}")
+        if of is not None:                    # 'of 3' after this part's label is the part count (any film length)
+            out += of + ("{total}" if int(tot) >= n else tot)
+        return out
+    return _PART_LABEL.sub(sub, text or "")
+
+
+def normalize_part_labels(design, part_index=0, total=None):
+    """templatize_parts() on every text layer of the design (in place). Returns how many layers changed."""
+    changed = 0
+    for layer in design.layers:
+        if layer.kind == "text":
+            new = templatize_parts(layer.text, part_index, total)
+            if new != layer.text:
+                layer.text, changed = new, changed + 1
+    return changed
 
 
 def active_at(layer, t):
@@ -370,13 +410,17 @@ def center_snap(start0, size, canvas, den, pct0, pct, tol=SNAP_TOL):
     return min(100.0, max(0.0, pct0 + (canvas / 2 - size / 2 - start0) * 100 / den)), True
 
 
-def render_preview(ffmpeg, video, at, design, part_index, total, out_png, max_dim=600, rel_t=None):
-    """One composed frame as PNG. Uses a grey dummy picture if no video is loaded yet."""
+def render_preview(ffmpeg, video, at, design, part_index, total, out_png, max_dim=600, rel_t=None, fit=None):
+    """One composed frame as PNG. Uses a grey dummy picture if no video is loaded yet.
+    fit = (W, H): first fit the frame into that size like a joined timeline export does (timeline.fit_filter)."""
     W, H = CANVASES[design.canvas]
     s = min(1.0, max_dim / max(W, H))
     size = (int(W * s) // 2 * 2, int(H * s) // 2 * 2)
     with tempfile.TemporaryDirectory(prefix="mcp_pv_") as work:
-        g = build_graph(design, part_index, total, work, preview=size, at_rel=rel_t)
+        g = build_graph(design, part_index, total, work, preview=size, at_rel=rel_t,
+                        vin="[fit]" if fit else "[0:v]")
+        if fit:
+            g = replace(g, filter=f"[0:v]{fit_filter(fit)}[fit];" + g.filter)
         cmd = [ffmpeg, "-y", "-hide_banner", "-v", "error"]
         if video and os.path.isfile(video):
             cmd += ["-ss", f"{at:.2f}", "-i", video]

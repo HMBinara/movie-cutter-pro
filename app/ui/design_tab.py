@@ -3,13 +3,20 @@ import tkinter as tk
 import tkinter.font as tkfont
 from tkinter import ttk, filedialog, messagebox
 from dataclasses import replace
+from pathlib import Path
 
-from ..config import BG, PANEL, PANEL2, BORDER, MUTED, ACCENT_HOVER
+from ..config import BG, PANEL, PANEL2, BORDER, MUTED, TEXT, ACCENT, ACCENT_HOVER, FONT
 from ..design import (CANVASES, FONTS, VIDEO_FITS, HANDLES, Layer, Design, render_preview, resolve, active_at,
-                      image_size, video_box, drag_scale, anchor_pct, center_snap)
-from .widgets import ScrollFrame, px
+                      image_size, video_box, drag_scale, anchor_pct, center_snap, part_number_from_name,
+                      normalize_part_labels)
+from ..job import PartClip
+from ..ffmpeg_tools import probe, VideoInfo
+from ..timeline import (MediaItem, join_clips, insert_item, move_item, sequence_duration)
+from ..utils import fmt, natural_key
+from .widgets import px, Drawer
 from .tracks import TrackTimeline, mmss
 
+VIDEO_TYPES = [("Video files", "*.mp4 *.mov *.mkv *.avi *.webm *.m4v"), ("All files", "*.*")]
 IMG_TYPES = [("Images", "*.png *.jpg *.jpeg *.webp *.bmp"), ("All files", "*.*")]
 if sys.platform.startswith("win"):
     HANDLE_CURSOR = {"nw": "size_nw_se", "se": "size_nw_se", "ne": "size_ne_sw", "sw": "size_ne_sw",
@@ -49,6 +56,12 @@ class DesignTab(ttk.Frame):
         self.sel = None                        # id of the selected layer
         self.video_on = False                  # True = the video itself is the drag / nudge target
         self.vtarget = _VideoTarget(self)
+        self.clips = []                        # [(path, VideoInfo)] the clip list (bin) of this tab
+        self.seq, self.seq_sel = [], None      # timeline.MediaItem placed on the timeline / selected block
+        self._bin_drag = None
+        self.part_of, self._named = {}, set()  # list path key -> PartClip (cut parts) / keys numbered from the name
+        self.export_vars = {}                  # list path key -> BooleanVar (ticked for Save All Parts)
+        self.film_first, self._film_vars = False, {}   # True = show the film's parts (Cut & Save) before the rest
         self.cur_time, self._time_init = 0.0, False    # playhead, seconds inside the previewed part
         self.max_dim, self._area = 520, (400, 520)
         self.pv_scale, self._pv_W = 1.0, 1080
@@ -86,14 +99,14 @@ class DesignTab(ttk.Frame):
 
     # ================= layout =================
     def _build(self):
-        left = ScrollFrame(self, bg=PANEL, width=px(self, 360), padding=(20, 6, 20, 24))
-        left.pack(side="left", fill="y")
-        b = left.body
+        # left: a drawer opened from the rail - page "design" (output, selected layer, template), page "clips"
+        self.drawer = Drawer(self, self.app.drawer_width(), on_close=self.app._drawer_closed)
+        pages = {"design": self.drawer.add_page("design", "Design"), "clips": self.drawer.add_page("clips", "Clips")}
+        b = pages["design"]
 
-        def sec(text, first=False):
-            if not first:                                       # thin divider between groups
-                tk.Frame(b, bg=BORDER, height=1).pack(fill="x", pady=(20, 0))
-            ttk.Label(b, text=text, style="Group.TLabel").pack(anchor="w", pady=(16, 10))
+        def sec(text):
+            first = not b.winfo_children()
+            ttk.Label(b, text=text, style="Group.TLabel").pack(anchor="w", pady=(6 if first else 22, 10))
 
         def grid(parent):
             """4-column form: caption | field | caption | field  (fields stretch)."""
@@ -116,7 +129,7 @@ class DesignTab(ttk.Frame):
             return items
 
         # --- output ---
-        sec("OUTPUT DESIGN", first=True)
+        sec("OUTPUT")
         ttk.Checkbutton(b, text="Use this design when cutting", variable=self.enabled,
                         style="Panel.TCheckbutton").pack(anchor="w", pady=(0, 8))
         g = grid(b)
@@ -124,25 +137,57 @@ class DesignTab(ttk.Frame):
         field(g, 1, "Video fit", ttk.Combobox(g, textvariable=self.vfit, values=VIDEO_FITS, state="readonly"))
         field(g, 2, "Background", ttk.Entry(g, textvariable=self.bgc))
 
+        # --- clips page (e.g. Part_01.mp4, Part_02.mp4 cut in the Cut tab): drag them onto the timeline ---
+        b = pages["clips"]
+        sec("LIBRARY")
+        row = ttk.Frame(b, style="Panel.TFrame"); row.pack(fill="x")
+        ttk.Button(row, text="+ Add clips…", style="Chip.TButton", command=self.add_clips).pack(
+            side="left", fill="x", expand=True)
+        ttk.Button(row, text="Remove", style="Chip.TButton", command=self.remove_clip).pack(side="left", padx=(6, 0))
+        self.clip_list = tk.Listbox(b, height=12, bg=PANEL2, fg=TEXT, selectbackground=ACCENT,
+                                    selectforeground="white", highlightthickness=1, highlightbackground=BORDER,
+                                    highlightcolor=ACCENT, relief="flat", activestyle="none", borderwidth=0,
+                                    exportselection=False, font=(FONT, 9))
+        self.clip_list.pack(fill="x", pady=(10, 0))
+        self.clip_list.bind("<ButtonPress-1>", self._bin_press)
+        self.clip_list.bind("<B1-Motion>", self._bin_motion)
+        self.clip_list.bind("<ButtonRelease-1>", self._bin_release)
+        self.clip_list.bind("<Double-Button-1>", self._bin_double)
+        self.clip_info = ttk.Label(b, text="", style="Muted.TLabel", wraplength=px(self, 300))
+        self.clip_info.pack(anchor="w", pady=(8, 0))
+
+        # --- cut parts to export with Save All Parts (ticked = exported) ---
+        sec("EXPORT PARTS")
+        row = ttk.Frame(b, style="Panel.TFrame"); row.pack(fill="x")
+        ttk.Button(row, text="All", style="Chip.TButton", command=lambda: self._tick_parts(True)).pack(side="left")
+        ttk.Button(row, text="None", style="Chip.TButton", command=lambda: self._tick_parts(False)).pack(
+            side="left", padx=(6, 0))
+        self.parts_box = ttk.Frame(b, style="Panel.TFrame")
+        self.parts_box.pack(fill="x", pady=(8, 0))
+        self.parts_empty = ttk.Label(self.parts_box, text="No cut parts loaded", style="Muted.TLabel")
+        self.parts_empty.pack(anchor="w")
+
         # --- selected layer ---
-        sec("SELECTED LAYER")
+        b = pages["design"]
+        sec("SELECTED")
         self.sel_lbl = ttk.Label(b, text="", style="SelHead.TLabel")
         self.sel_lbl.pack(anchor="w", pady=(0, 8))
         p = grid(b)
+        self.props = p                                  # hidden while a clip block is selected
         field(p, 0, "Name", ttk.Entry(p, textvariable=self.l_name))
         self.kind_box = ttk.Frame(p, style="Panel.TFrame")
         self.kind_box.grid(row=1, column=0, columnspan=4, sticky="ew", pady=(6, 6))
 
         self.text_frame = ttk.Frame(self.kind_box, style="Panel.TFrame")
-        ttk.Label(self.text_frame, text="Text  ·  {part}  {part02}  {total}", style="Field.TLabel").pack(anchor="w")
-        self.l_text = tk.Text(self.text_frame, height=3, wrap="word", bg=PANEL2, fg="#e8e8ef", insertbackground="#e8e8ef",
+        ttk.Label(self.text_frame, text="Text", style="Field.TLabel").pack(anchor="w")
+        self.l_text = tk.Text(self.text_frame, height=3, wrap="word", bg=PANEL2, fg=TEXT, insertbackground=TEXT,
                               relief="flat", highlightthickness=1, highlightbackground=BORDER,
-                              highlightcolor=ACCENT_HOVER, font=("Segoe UI", 10), padx=6, pady=5)
+                              highlightcolor=ACCENT, font=(FONT, 10), padx=8, pady=6)
         self.l_text.pack(fill="x", pady=(4, 0))
         self.l_text.bind("<KeyRelease>", self._layer_changed)
 
         self.image_frame = ttk.Frame(self.kind_box, style="Panel.TFrame")
-        ttk.Label(self.image_frame, text="Image file  ·  PNG", style="Field.TLabel").pack(anchor="w")
+        ttk.Label(self.image_frame, text="Image file", style="Field.TLabel").pack(anchor="w")
         r2 = ttk.Frame(self.image_frame, style="Panel.TFrame"); r2.pack(fill="x", pady=(4, 0))
         ttk.Entry(r2, textvariable=self.l_path).pack(side="left", fill="x", expand=True)
         ttk.Button(r2, text="Browse", style="Chip.TButton", command=lambda: self.browse(self.l_path)).pack(side="left", padx=(6, 0))
@@ -162,9 +207,12 @@ class DesignTab(ttk.Frame):
             side="left", fill="x", expand=True)
         ttk.Button(row, text="📂  Load…", style="Chip.TButton", command=self.load_design).pack(
             side="left", fill="x", expand=True, padx=(6, 0))
+        ttk.Button(b, text="#  Auto part numbers", style="Chip.TButton", command=self.auto_part_numbers).pack(
+            fill="x", pady=(6, 0))
 
         # --- right workspace: monitor on top (gets all spare height), tracks at the bottom ---
-        right = ttk.Frame(self, padding=(12, 8, 12, 8)); right.pack(side="left", fill="both", expand=True)
+        right = ttk.Frame(self, padding=(16, 12, 16, 10)); right.pack(side="left", fill="both", expand=True)
+        self.drawer.before = right
         # monitor | tracks split by a draggable divider (drag it down for a bigger preview, up for more rows)
         split = ttk.PanedWindow(right, orient="vertical"); split.pack(fill="both", expand=True)
         monitor = ttk.Frame(split)
@@ -172,7 +220,7 @@ class DesignTab(ttk.Frame):
         tracks = tk.Frame(split, bg=BORDER, padx=1, pady=1)               # 1px border around the editor
         split.add(monitor, weight=1)
         split.add(tracks, weight=0)
-        bar = ttk.Frame(tracks, style="Panel.TFrame", padding=(12, 6)); bar.pack(fill="x")
+        bar = ttk.Frame(tracks, style="Panel.TFrame", padding=(12, 7)); bar.pack(fill="x")
         ttk.Label(bar, text="TRACKS", style="Group.TLabel").pack(side="left", padx=(0, 12))
         for item in (("+ Text", lambda: self.add_layer("text")), ("+ Image", lambda: self.add_layer("image")), None,
                      ("Copy", self.copy_layer), ("Delete", self.del_layer), None,
@@ -183,7 +231,7 @@ class DesignTab(ttk.Frame):
             ttk.Button(bar, text=item[0], width=max(3, len(item[0]) + 1), style="Tool.TButton",
                        command=item[1]).pack(side="left", padx=(0, 3))
         tbody = tk.Frame(tracks, bg=BG); tbody.pack(fill="both", expand=True)
-        self.tl = TrackTimeline(tbody, self, height=130)
+        self.tl = TrackTimeline(tbody, self, height=162)
         tl_sb = ttk.Scrollbar(tbody, orient="vertical", command=self.tl.yview)
         self.tl.configure(yscrollcommand=tl_sb.set)
         tl_sb.pack(side="right", fill="y")
@@ -191,8 +239,8 @@ class DesignTab(ttk.Frame):
 
         # transport (ONE slim row under the monitor): part picker, refresh, scrubber, time readout
         scrub = ttk.Frame(monitor); scrub.pack(side="bottom", fill="x", pady=(8, 6))
-        ttk.Label(scrub, text="Part", style="Bar.TLabel").pack(side="left")
-        self.pv_combo = ttk.Combobox(scrub, textvariable=self.pv_part, state="readonly", width=8)
+        ttk.Label(scrub, text="Show", style="Bar.TLabel").pack(side="left")
+        self.pv_combo = ttk.Combobox(scrub, textvariable=self.pv_part, state="readonly", width=22)
         self.pv_combo.pack(side="left", padx=(6, 4))
         self.pv_combo.bind("<<ComboboxSelected>>", self._pv_part_changed)
         ttk.Button(scrub, text="⟳", width=3, style="Tool.TButton",
@@ -209,14 +257,12 @@ class DesignTab(ttk.Frame):
         self.pv_area.bind("<Configure>", self._area_resized)
         self.pv = tk.Canvas(self.pv_area, bg=PANEL, highlightthickness=0, width=300, height=300, takefocus=1)
         self.pv.pack(expand=True)
-        self.pv.create_text(150, 150, text="Preview appears here", fill="#8b8b9a", tags="msg")
-        corner = dict(bg=PANEL, fg=MUTED, font=("Segoe UI", 9))
+        self.pv.create_text(150, 150, text="Preview", fill=MUTED, tags="msg")
+        corner = dict(bg=PANEL, fg=MUTED, font=(FONT, 9))
         self.canvas_lbl = tk.Label(self.pv_area, text="", **corner)
         self.canvas_lbl.place(x=10, y=8)
         self.pv_status = tk.Label(self.pv_area, text="", wraplength=px(self, 420), justify="right", **corner)
         self.pv_status.place(relx=1.0, x=-10, y=8, anchor="ne")
-        tk.Label(self.pv_area, text="Drag  ·  handles resize  ·  arrows nudge  ·  no subtitles in preview",
-                 **corner).place(x=10, rely=1.0, y=-6, anchor="sw")
         self.pv.bind("<Button-1>", self._pv_down)
         self.pv.bind("<B1-Motion>", self._pv_move)
         self.pv.bind("<ButtonRelease-1>", self._pv_up)
@@ -224,20 +270,343 @@ class DesignTab(ttk.Frame):
         for key, dx, dy in (("Left", -1, 0), ("Right", 1, 0), ("Up", 0, -1), ("Down", 0, 1)):
             self.pv.bind(f"<{key}>", lambda e, dx=dx, dy=dy: self._nudge(dx, dy, e))
 
-    # ================= time / parts =================
-    def _idx(self, var=None):
-        try:
-            return int((var or self.pv_part).get().split()[-1]) - 1
-        except Exception:
+    # ================= time / parts / clip timeline =================
+    # self.clips = the clip list ("bin"); self.seq = clips placed on the timeline (drag from the list, or
+    # double-click). With placed clips the timeline is ONE programme: its length is the sum of the clips (not the
+    # Cut tab parts), the preview / Save play them in this order, {part} = 1 and {total} = 1.
+    # Without placed clips but with cut PARTS in the list (Cut -> Add Design, or files named Part_03.mp4) the
+    # picker lists those parts: each previews / exports with its REAL {part} / {part02} / {total}.
+    # Otherwise the picker lists the Cut tab parts of the loaded film as before.
+    def _idx(self):
+        return max(0, self.pv_combo.current())
+
+    @staticmethod
+    def _key(path):
+        return os.path.normcase(os.path.abspath(path))
+
+    def loaded_parts(self):
+        """[PartClip] of the list entries that are cut parts, in part order."""
+        out = []
+        for p, i in self.clips:
+            pc = self.part_of.get(self._key(p))
+            if pc:
+                out.append(replace(pc, path=p, duration=i.duration))
+        return sorted(out, key=lambda c: (c.index, natural_key(c.path)))
+
+    def mode(self):
+        """What the Design tab shows and saves:
+        "film"     - the Cut tab film's parts, still to be cut (Cut tab -> Add Design before cutting; Cut & Save),
+        "timeline" - clips placed on the Clips row (one programme),
+        "parts"    - cut part files in the list (after a cut, or files named Part_03.mp4)."""
+        if self.film_first and self.app.parts:
+            return "film"
+        if self.seq:
+            return "timeline"
+        return "parts" if self.loaded_parts() else "film"
+
+    def show_film_parts(self):
+        """Cut tab -> Add Design before cutting: preview / design the film's own parts (nothing to upload)."""
+        self.film_first = True
+        self._refresh_choices(select=0)
+        self._pv_part_changed()
+
+    def active_part(self):
+        """The PartClip shown in parts mode, or None (timeline / Cut tab film)."""
+        if self.mode() != "parts":
+            return None
+        parts = self.loaded_parts()
+        return parts[min(self._idx(), len(parts) - 1)] if parts else None
+
+    def label_index(self):
+        """0-based number for {part} / {part02} of what is shown."""
+        if self.mode() == "timeline":
             return 0
+        pc = self.active_part()
+        return pc.index if pc else self._idx()
+
+    def label_total(self):
+        pc = self.active_part()
+        return pc.total if pc else self.part_count()
+
+    def part_count(self):
+        m = self.mode()
+        if m == "timeline":
+            return 1
+        return len(self.loaded_parts()) if m == "parts" else max(1, len(self.app.parts))
+
+    def seq_layout(self):
+        """timeline.Layout of the placed clips (None = nothing placed / not in timeline mode)."""
+        return join_clips(self.seq) if self.mode() == "timeline" else None
+
+    def _info_of(self, path):
+        k = self._key(path)
+        return next((i for p, i in self.clips if self._key(p) == k), None)
+
+    def source_info(self):
+        """Size of the picture that enters the design: the joined timeline size, a cut part, or the Cut tab film."""
+        lay = self.seq_layout()
+        if lay:
+            return VideoInfo(lay.duration, lay.size[0], lay.size[1], lay.fps)
+        pc = self.active_part()
+        if pc:
+            return self._info_of(pc.path)
+        return getattr(self.app, "main_info", None)
+
+    def video_label(self):
+        m = self.mode()
+        if m == "timeline":
+            return f"Timeline  ·  {len(self.seq)} clip{'s' if len(self.seq) != 1 else ''}"
+        return f"Part {self.label_index() + 1:02d}" if m == "parts" else f"Part {self._idx() + 1}"
+
+    def seq_names(self):
+        return [Path(it.path).name for it in self.seq]
 
     def part_duration(self):
+        if self.mode() == "timeline":
+            return max(0.1, sequence_duration(self.seq))
+        pc = self.active_part()
+        if pc:
+            return max(0.1, pc.duration)
         parts, i = self.app.parts, self._idx()
         return (parts[i][1] - parts[i][0]) if parts and i < len(parts) else 60.0
 
     def part_start(self):
+        if self.mode() != "film":
+            return 0.0
         parts, i = self.app.parts, self._idx()
         return parts[i][0] if parts and i < len(parts) else 0.0
+
+    def _choices(self):
+        m = self.mode()
+        if m == "timeline":
+            return [f"Timeline  ·  {mmss(self.part_duration())}"]
+        if m == "parts":
+            return [f"Part {c.index + 1:02d} / {c.total}  ·  {Path(c.path).name}" for c in self.loaded_parts()]
+        n = self.part_count()
+        return [f"Part {i + 1:02d} / {n}  ·  film" for i in range(n)] if self.app.parts else ["Part 1"]
+
+    def _refresh_choices(self, select=None):
+        """Fill the Show picker + clip list; select = index to show (None = keep the current one)."""
+        vals = self._choices()
+        k = self._idx() if select is None else select
+        k = min(max(0, k), len(vals) - 1)
+        self.pv_combo.config(values=vals)
+        self.pv_part.set(vals[k])
+        keep = self.clip_list.curselection()
+        self.clip_list.delete(0, "end")
+        for p, i in self.clips:
+            self.clip_list.insert("end", f"{Path(p).name}   {fmt(i.duration)}  ·  {i.width}×{i.height}")
+        if keep and keep[0] < len(self.clips):
+            self.clip_list.selection_set(keep[0])
+        n = len(self.seq)
+        self.clip_info.config(text=f"On timeline: {n} clip{'s' if n != 1 else ''}  ·  {mmss(self.part_duration())}"
+                              if n else "")
+        self._rebuild_export_list()
+        if hasattr(self.app, "btn_saveall"):
+            self.app.update_footer()
+
+    def _probe_into_list(self, paths):
+        """Probe and append new files to the clip list. Returns the paths that were added."""
+        app = self.app
+        have = {self._key(p) for p, _ in self.clips}
+        added, bad = [], []
+        self.pv_status.config(text="Reading clips…"); self.update_idletasks()
+        for p in paths:
+            if self._key(p) in have:
+                added.append(p); continue                      # already listed: still counts (e.g. a re-cut)
+            try:
+                info = probe(app.ffprobe, p)
+            except Exception:
+                bad.append(f"{Path(p).name}: not a readable video"); continue
+            if info.duration <= 0.1:
+                bad.append(f"{Path(p).name}: too short"); continue
+            self.clips.append((p, info)); have.add(self._key(p)); added.append(p)
+        self.pv_status.config(text="")
+        if bad:
+            messagebox.showwarning("Some clips skipped", "\n".join(bad[:12]))
+        return added
+
+    def add_clips(self):
+        if not self.app.ffprobe:
+            return self.app.warn_ffmpeg()
+        paths = filedialog.askopenfilenames(title="Add clips (e.g. Part_01.mp4, Part_02.mp4)", filetypes=VIDEO_TYPES)
+        if not paths:
+            return
+        self._probe_into_list(sorted(paths, key=natural_key))
+        self._number_named_parts()
+        self.film_first = False
+        self._refresh_choices(select=0)
+        self._pv_part_changed()
+
+    def _number_named_parts(self):
+        """Clips named like Part_03.mp4 (added by hand) become parts; {total} = the highest number / their count.
+        Parts that came from the Cut tab keep their exact numbers."""
+        named = []
+        for p, i in self.clips:
+            k = self._key(p)
+            if k in self.part_of and k not in self._named:
+                continue
+            n = part_number_from_name(p)
+            if n:
+                named.append((k, p, i, n))
+        total = max([n for *_, n in named] + [len(named)]) if named else 0
+        for k, p, i, n in named:
+            srt = str(Path(p).with_suffix(".srt"))
+            self.part_of[k] = PartClip(p, i.duration, n - 1, total, srt if os.path.isfile(srt) else "")
+            self._named.add(k)
+
+    def load_parts(self, parts):
+        """Cut -> Add Design: the exported parts (PartClip, real numbers) become the clip list, in part order;
+        the clip timeline is cleared so the Show picker steps through Part 01, Part 02, ..."""
+        if not self.app.ffprobe:
+            return self.app.warn_ffmpeg()
+        parts = sorted([c for c in parts if os.path.isfile(c.path)], key=lambda c: c.index)
+        added = {self._key(p) for p in self._probe_into_list([c.path for c in parts])}
+        for c in parts:
+            k = self._key(c.path)
+            if k in added:
+                self.part_of[k] = c
+                self._named.discard(k)
+        self.seq, self.seq_sel, self.film_first = [], None, False
+        first = next((k for k, c in enumerate(self.loaded_parts())
+                      if parts and self._key(c.path) == self._key(parts[0].path)), 0)
+        self._refresh_choices(select=first)
+        self._pv_part_changed()
+        return len(added)
+
+    # ---- Save All Parts selection ----
+    def _rebuild_export_list(self):
+        for w in self.parts_box.winfo_children():
+            if w is not self.parts_empty:
+                w.destroy()
+        if self.mode() == "film" and self.app.parts:          # film parts = the Cut tab selection (Cut & Save)
+            self.parts_empty.pack_forget()
+            for i in range(len(self.app.parts)):
+                v = tk.BooleanVar(value=i in self.app.selected)
+                v.trace_add("write", lambda *_, i=i, v=v: self._film_tick(i, v.get()))
+                ttk.Checkbutton(self.parts_box, text=f"Part {i + 1:02d}  ·  film", variable=v,
+                                style="Panel.TCheckbutton").pack(anchor="w", pady=1)
+                self._film_vars[i] = v
+            return
+        self._film_vars = {}
+        parts = self.loaded_parts() if self.mode() == "parts" else []
+        keys = [self._key(c.path) for c in parts]
+        self.export_vars = {k: self.export_vars.get(k) or tk.BooleanVar(value=True) for k in keys}
+        if not parts:
+            self.parts_empty.pack(anchor="w"); return
+        self.parts_empty.pack_forget()
+        for c, k in zip(parts, keys):
+            ttk.Checkbutton(self.parts_box, text=f"Part {c.index + 1:02d}  ·  {Path(c.path).name}",
+                            variable=self.export_vars[k], style="Panel.TCheckbutton").pack(anchor="w", pady=1)
+
+    def _film_tick(self, i, on):
+        sel = set(self.app.selected)
+        sel = sel | {i} if on else sel - {i}
+        if sel != self.app.selected:
+            self.app.selected = sel
+            self.app.sync()
+
+    def sync_film_ticks(self):
+        """The Cut tab selection changed (All / None / clicks): mirror it on the film checkboxes."""
+        for i, v in self._film_vars.items():
+            if v.get() != (i in self.app.selected):
+                v.set(i in self.app.selected)
+
+    def _tick_parts(self, on):
+        if self.mode() == "film" and self.app.parts:
+            self.app.selected = set(range(len(self.app.parts))) if on else set()
+            self.app.sync()
+            return
+        for v in self.export_vars.values():
+            v.set(on)
+
+    def batch_selection(self):
+        """[PartClip] ticked for Save All Parts, in part order."""
+        return [c for c in self.loaded_parts() if self.export_vars.get(self._key(c.path), tk.BooleanVar()).get()]
+
+    def remove_clip(self):
+        """Remove the selected clip from the list (and every block of it on the timeline)."""
+        sel = self.clip_list.curselection()
+        if not sel:
+            return
+        path = self.clips.pop(sel[0])[0]
+        k = self._key(path)
+        self.part_of.pop(k, None); self._named.discard(k); self.export_vars.pop(k, None)
+        self.seq = [it for it in self.seq if it.path != path]
+        if self.seq_sel is not None:
+            self.seq_sel = None
+            self.reload_layers()
+        self.seq_changed()
+
+    # ---- the Clips row of the timeline ----
+    def place_clip(self, k, index=None):
+        """Put clip k of the list on the timeline at position index (None = at the end)."""
+        if not 0 <= k < len(self.clips):
+            return
+        p, i = self.clips[k]
+        item = MediaItem(p, i.duration, i.has_audio, width=i.width, height=i.height, fps=i.fps)
+        index = len(self.seq) if index is None else index
+        self.seq = insert_item(self.seq, item, index)
+        self.seq_sel = min(index, len(self.seq) - 1)
+        self.film_first = False                          # a placed clip switches to the clip timeline
+        self.seq_changed()
+
+    def move_seq(self, src, dst):
+        """Reorder: the block at src goes before / after the others (dst = index after removing it)."""
+        if src == dst or not 0 <= src < len(self.seq):
+            return
+        self.seq = move_item(self.seq, src, dst)
+        self.seq_sel = max(0, min(dst, len(self.seq) - 1))
+        self.seq_changed()
+
+    def select_seq(self, k):
+        self.seq_sel = k
+        self.video_on = False
+        self.sel_lbl.config(text=f"\u25a4  {self.seq_names()[k]}  \u00b7  clip {k + 1} of {len(self.seq)}")
+        self.props.pack_forget()                        # the layer fields do not belong to a clip
+        self.tl.redraw()
+
+    def remove_seq(self, k):
+        if 0 <= k < len(self.seq):
+            self.seq.pop(k)
+            self.seq_sel = None
+            self.seq_changed()
+            self.reload_layers()                         # back to the layer that was selected
+
+    def seq_changed(self):
+        """The placed clips changed: new length / order -> picker, scrubber, tracks and preview."""
+        self._refresh_choices(select=0)
+        self._pv_part_changed()
+
+    def _bin_press(self, e):
+        k = self.clip_list.nearest(e.y)
+        inside = self.clips and 0 <= k < len(self.clips) and e.y <= self.clip_list.bbox(k)[1] + 30
+        self._bin_drag = dict(k=k, x=e.x_root, y=e.y_root, on=False) if inside else None
+
+    def _bin_motion(self, e):
+        d = self._bin_drag
+        if not d:
+            return
+        if not d["on"] and abs(e.x_root - d["x"]) + abs(e.y_root - d["y"]) > 8:
+            d["on"] = True
+            self.clip_list.config(cursor="hand2")
+        if d["on"]:
+            self.tl.drop_hover(e.x_root, e.y_root)
+
+    def _bin_release(self, e):
+        d, self._bin_drag = self._bin_drag, None
+        self.clip_list.config(cursor="")
+        if not d or not d["on"]:
+            return
+        index = self.tl.drop_hover(e.x_root, e.y_root)
+        self.tl.drop_hover(None, None)
+        if index is not None:
+            self.place_clip(d["k"], index)
+
+    def _bin_double(self, e):
+        k = self.clip_list.nearest(e.y)
+        if self.clips and 0 <= k < len(self.clips):
+            self.place_clip(k)
 
     def set_time(self, t, quick=False, from_scale=False):
         T = self.part_duration()
@@ -261,11 +630,7 @@ class DesignTab(ttk.Frame):
         self.set_time(min(self.cur_time or 0, T))
 
     def on_show(self):
-        n = max(1, len(self.app.parts))
-        vals = [f"Part {i + 1}" for i in range(n)]
-        self.pv_combo.config(values=vals)
-        if self.pv_part.get() not in vals:
-            self.pv_part.set(vals[0])
+        self._refresh_choices()
         T = self.part_duration()
         self.scale.config(to=T)
         if not self._time_init or self.cur_time > T:
@@ -317,15 +682,20 @@ class DesignTab(ttk.Frame):
         self._select_layer(lay.id)
 
     def select_layer_id(self, lid):
-        self.video_on = False
+        self.video_on, self.seq_sel = False, None
         self._select_layer(lid)
 
     def select_video(self):
         """The video box becomes the target (click it in the preview or the Video row in the tracks)."""
-        self.video_on = True
+        self.video_on, self.seq_sel = True, None
+        self._show_props()
         self.sel_lbl.config(text="\u25b6  Video")
         self.tl.redraw()
         self.draw_overlay()
+
+    def _show_props(self):
+        if not self.props.winfo_manager():
+            self.props.pack(fill="x", after=self.sel_lbl)
 
     def _target(self, lid):
         return self.vtarget if lid == "video" else self.design.layer(lid)
@@ -335,6 +705,7 @@ class DesignTab(ttk.Frame):
         if not l:
             return
         self.sel = lid
+        self._show_props()
         self._loading = True
         self.l_name.set(l.name); self.l_path.set(l.path)
         self.l_color.set(l.color); self.l_font.set(l.font); self.l_box.set(l.box); self.l_boxcolor.set(l.box_color)
@@ -400,6 +771,8 @@ class DesignTab(ttk.Frame):
         self.schedule_preview()
 
     def del_layer(self):
+        if self.seq_sel is not None:                     # a block in the Clips row is selected
+            return self.remove_seq(self.seq_sel)
         if self.video_on:
             return
         if self.sel is None:
@@ -446,11 +819,22 @@ class DesignTab(ttk.Frame):
                 d = Design.from_json(f.read())
         except Exception as e:
             messagebox.showerror("Cannot load design", str(e)); return
+        n = normalize_part_labels(d, 0, self.label_total())  # a template made on Part 1: "Part 1" -> "Part {part}"
         self.app.design = d
         self.sel = None
         self._load_settings()
         self.reload_layers()
         self.schedule_preview(100)
+        self.pv_status.config(text=f"Template loaded  ·  {n} label{'s' if n != 1 else ''} now auto-numbered"
+                              if n else "Template loaded")
+
+    def auto_part_numbers(self):
+        """Typed 'Part 3' / 'Episode 03' while Part 3 is shown -> {part} / {part02} (and 'of N' -> {total})."""
+        n = normalize_part_labels(self.design, self.label_index(), self.label_total())
+        self.reload_layers()
+        self.schedule_preview(0)
+        self.pv_status.config(text=f"{n} label{'s' if n != 1 else ''} auto-numbered" if n
+                              else f"No 'Part {self.label_index() + 1}' labels found")
 
     # ================= preview rendering =================
     def _calc_max_dim(self):
@@ -480,26 +864,35 @@ class DesignTab(ttk.Frame):
             self._pv_again = True; return
         if not app.ffmpeg:
             self.pv_status.config(text="ffmpeg not found - preview unavailable."); return
-        total = max(1, len(app.parts))
-        idx = min(self._idx(), total - 1)
+        idx = min(self._idx(), self.part_count() - 1)
+        label, total = self.label_index(), self.label_total()  # what {part} / {total} show (same as the export)
         rel = self.cur_time or 0.0
         at = 0.0
-        if app.parts:
-            s, e = app.parts[idx]
-            at = min(s + rel, e - 0.1)
         self._pv_n += 1
         out = os.path.join(self._tmp, f"pv{self._pv_n}.png")
         design, video, ffmpeg, md = copy.deepcopy(self.design), app.video, app.ffmpeg, self.max_dim
-        if getattr(app, "layout", None) is not None and app.parts:
-            clip, at = app.layout.source_at(at)          # same frame the export will use
-            video = clip.path
+        fit = None
+        lay = self.seq_layout()
+        pc = self.active_part()
+        if lay:                                           # the clip timeline: same order / size as the export
+            src, at = lay.source_at(min(rel, max(0.0, lay.duration - 0.1)))
+            video, at = src.path, min(at, max(0.0, src.end - 0.1))
+            fit = lay.size if not lay.simple else None
+        elif pc:                                          # a loaded cut part: plain file time
+            video, at = pc.path, min(rel, max(0.0, pc.duration - 0.1))
+        elif app.parts:
+            s, e = app.parts[idx]
+            at = min(s + rel, e - 0.1)
+            if getattr(app, "layout", None) is not None:
+                src, at = app.layout.source_at(at)        # same frame the export will use
+                video = src.path
         self._pv_W = CANVASES[design.canvas][0]
         self._pv_busy = True
         self.pv_status.config(text="Rendering preview…")
 
         def work():
             try:
-                render_preview(ffmpeg, video, at, design, idx, total, out, md, rel_t=rel)
+                render_preview(ffmpeg, video, at, design, label, total, out, md, rel_t=rel, fit=fit)
                 err = None
             except Exception as ex:
                 err = str(ex)
@@ -539,7 +932,7 @@ class DesignTab(ttk.Frame):
         return self._fonts[key]
 
     def _video_geom(self):
-        i = getattr(self.app, "main_info", None)
+        i = self.source_info()
         sw, sh = (i.width, i.height) if i else (1280, 720)       # 1280x720 = the grey dummy without a video
         b = video_box(self.design, sw, sh)
         return b, b[2], b[3]
@@ -551,7 +944,7 @@ class DesignTab(ttk.Frame):
         d = self.design
         W, H = CANVASES[d.canvas]
         k = W / 1080
-        val = resolve(d, l, self._idx(), max(1, len(self.app.parts)))
+        val = resolve(d, l, self.label_index(), self.label_total())
         if not val or not val.strip() or not active_at(l, self.cur_time or 0.0):
             return None
         if l.kind == "image":
@@ -597,7 +990,7 @@ class DesignTab(ttk.Frame):
                     c.create_rectangle(hx - 5, hy - 5, hx + 5, hy + 5, fill=ACCENT_HOVER, outline="white", tags="ov")
                 ty = y0 - 18 if y0 >= 18 else y1 + 2
                 t = c.create_text(x0 + 6, ty + 8, text=l.name, anchor="w", fill="white",
-                                  font=("Segoe UI", 8, "bold"), tags="ov")
+                                  font=(FONT, 8, "bold"), tags="ov")
                 bx = c.bbox(t)
                 c.tag_lower(c.create_rectangle(x0, ty, bx[2] + 6, ty + 16, fill=ACCENT_HOVER, outline="",
                                                tags="ov"), t)

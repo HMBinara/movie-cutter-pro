@@ -1,22 +1,30 @@
-import os, sys, subprocess, threading
+import copy, os, sys, subprocess, threading
 import tkinter as tk
 from tkinter import ttk, filedialog, messagebox
+from dataclasses import replace
 from pathlib import Path
 
-from ..config import (APP_NAME, BG, PANEL, PANEL2, TEXT, MUTED, ACCENT, DIM, QUALITY_PRESETS, DEFAULT_QUALITY,
-                      SUBTITLE_FONTS, DEFAULT_SUB_SIZE)
+from ..config import (APP_NAME, BG, PANEL, BORDER, TEXT, MUTED, ACCENT, DIM, WARNING, FONT, QUALITY_PRESETS,
+                      DEFAULT_QUALITY, SUBTITLE_FONTS, DEFAULT_SUB_SIZE)
+from frontend.theme import TOKENS, size as token_size
 from ..utils import find_tool, fmt, unique_folder
 from ..ffmpeg_tools import probe, detect_gpu, JobControl
 from ..splitter import make_parts
-from ..timeline import make_sequence, MediaItem, move_item, layout_cues, parse_time, parse_speed, SPEEDS
+from ..timeline import make_sequence, MediaItem, layout_cues, parse_time, parse_speed, SPEEDS
 from ..subtitles import parse_srt, cut_cues, adjust_cues, parse_rate, short_time, SYNC_PRESETS
-from ..job import JobOptions, run_job, export_single_clip, edited_name, unique_path, same_file
+from ..job import (JobOptions, run_job, export_single_clip, edited_name, unique_path, same_file, source_paths,
+                   exported_parts, design_batch_jobs, run_design_batch, cut_and_save_options)
 from .styles import apply_styles
-from ..design import Design
+from ..design import Design, normalize_part_labels
 from .design_tab import DesignTab
-from .widgets import px
+from .widgets import px, Rail, Drawer
 
 CHECK_ON, CHECK_OFF = "☑", "☐"
+# left rail: tool key -> (view, drawer page)
+TOOLS = {"cut": ("cut", "film"), "subs": ("cut", "subs"), "export": ("cut", "export"),
+         "design": ("design", "design"), "clips": ("design", "clips")}
+RAIL_ITEMS = [("cut", "\u2702", "Cut"), ("subs", "\U0001F4AC", "Subtitles"), ("export", "\u2699", "Export"), None,
+              ("design", "\U0001F3A8", "Design"), ("clips", "\U0001F39E", "Clips")]
 
 
 def _dpi_aware():
@@ -44,9 +52,7 @@ class App(tk.Tk):
         self.ffmpeg, self.ffprobe = find_tool("ffmpeg"), find_tool("ffprobe")
         self.video, self.duration, self.parts = "", 0.0, []   # duration = length of the EDITED video
         self.main_info = None
-        self.media = []                             # timeline.MediaItem list in play order (one is the main film)
-        self.clip_sel, self._clip_drag = None, None  # selected clip index in the Clips lane / drag state
-        self.layout = None                          # timeline.Layout: trim / speed / join (parts use its time)
+        self.layout = None                          # timeline.Layout: trim / speed (parts use its time)
         self.selected = set()                       # indices of parts that will be cut
         self.out_root = str(Path.home() / "Videos" / "MovieCutterExports")
         self.last_folder = ""
@@ -83,61 +89,78 @@ class App(tk.Tk):
 
     # ================= layout =================
     def _build(self):
-        top = ttk.Frame(self, style="Top.TFrame", padding=(22, 10)); top.pack(fill="x")
-        ttk.Label(top, text="🎬  " + APP_NAME, style="Title.TLabel").pack(side="left")
-        self.tab_cut = ttk.Button(top, text="✂  Cut", command=lambda: self.show_tab("cut"))
-        self.tab_design = ttk.Button(top, text="🎨  Design", command=lambda: self.show_tab("design"))
-        self.tab_cut.pack(side="left", padx=(28, 4)); self.tab_design.pack(side="left")
-        self.badge = ttk.Label(top, text="", style="Badge.TLabel"); self.badge.pack(side="right")
+        # [ rail | drawer | workspace ]  over a slim footer
+        self.view, self.tool = None, None
+        self.rail = Rail(self, RAIL_ITEMS, self.open_tool, self.px(token_size(TOKENS["rail-width"], 78)))
+        self.rail.pack(side="left", fill="y")
         self._bottom()   # created before the middle so it stays pinned at the bottom
         self.body_area = ttk.Frame(self); self.body_area.pack(fill="both", expand=True)
         self.cut_view = ttk.Frame(self.body_area)
         self._sidebar(self.cut_view)
-        self._workspace(self.cut_view)
+        self.cut_drawer.before = self._workspace(self.cut_view)
         self.design_view = DesignTab(self.body_area, self)
-        self.show_tab("cut")
+        self.open_tool("cut")
+
+    def drawer_width(self):
+        return self.px(token_size(TOKENS["drawer-width"], 340))
+
+    def open_tool(self, key):
+        """Rail click: switch to the tool's view and open its drawer; clicking the active tool again
+        collapses / re-opens the drawer (more room for the preview and the tracks)."""
+        view, page = TOOLS[key]
+        drawer = self.cut_drawer if view == "cut" else self.design_view.drawer
+        if key == self.tool and view == self.view and drawer.is_open:
+            drawer.hide()
+        else:
+            if view != self.view:
+                self.show_tab(view)
+            drawer.show(page)
+        self.tool = key
+        self.rail.set_active(key, drawer.is_open)
+
+    def _drawer_closed(self):
+        self.rail.set_active(self.tool, False)
 
     def show_tab(self, name):
         self.cut_view.pack_forget(); self.design_view.pack_forget()
+        self.view = name
         if name == "design":
             self.design_view.pack(fill="both", expand=True)
             self.design_view.on_show()
         else:
             self.cut_view.pack(fill="both", expand=True)
         # footer: CUT N PARTS on the Cut tab, Save / Save Copy… on the Design tab (all stay right of Open folder)
-        for b in (self.btn_start, self.btn_save, self.btn_savecopy):
+        for b in (self.btn_start, self.btn_cutsave, self.btn_save, self.btn_savecopy, self.btn_saveall):
             b.pack_forget()
         if name == "design":
             self.btn_save.pack(side="right", before=self.btn_cancel)
             self.btn_savecopy.pack(side="right", padx=(8, 8), after=self.btn_save)
+            self.btn_saveall.pack(side="right", padx=(8, 0), after=self.btn_savecopy)
         else:
             self.btn_start.pack(side="right", before=self.btn_cancel)
-        self.tab_cut.config(style="TabOn.TButton" if name == "cut" else "Tab.TButton")
-        self.tab_design.config(style="TabOn.TButton" if name == "design" else "Tab.TButton")
+            self.btn_cutsave.pack(side="right", padx=(8, 8), after=self.btn_start)
+        self.update_footer()
+
+    def update_footer(self):
+        """Design tab showing the film's parts (not cut yet): the batch button is Cut & Save."""
+        film = self.view == "design" and self.design_view.mode() == "film" and bool(self.parts)
+        if not self.running:
+            self.btn_saveall.config(text="🎨  Cut & Save" if film else "Save All Parts")
 
     # ---- left: settings (scrollable) ----
     def _sidebar(self, parent):
-        self.side = ttk.Frame(parent, style="Panel.TFrame", width=self.px(380))
-        self.side.pack(side="left", fill="y"); self.side.pack_propagate(False)
-        self.sc = tk.Canvas(self.side, bg=PANEL, highlightthickness=0)
-        vsb = ttk.Scrollbar(self.side, orient="vertical", command=self.sc.yview)
-        self.sc.configure(yscrollcommand=vsb.set)
-        vsb.pack(side="right", fill="y"); self.sc.pack(side="left", fill="both", expand=True)
-        self.sbody = ttk.Frame(self.sc, style="Panel.TFrame", padding=(20, 14))
-        wid = self.sc.create_window((0, 0), window=self.sbody, anchor="nw")
-        self.sbody.bind("<Configure>", lambda e: self.sc.configure(scrollregion=self.sc.bbox("all")))
-        self.sc.bind("<Configure>", lambda e: self.sc.itemconfigure(wid, width=e.width))
-        for ev in ("<MouseWheel>", "<Button-4>", "<Button-5>"):
-            self.bind_all(ev, self._wheel)
+        """Cut tools as drawer pages: Film (video, trim, speed, split), Subtitles, Export (quality, save to)."""
+        self.cut_drawer = Drawer(parent, self.drawer_width(), on_close=self._drawer_closed)
+        self.sbody = self.cut_drawer.add_page("film", "Cut")
 
         # FILM
         self.section("FILM")
         ttk.Button(self.sbody, text="📂  Choose video…", command=self.choose_video).pack(fill="x")
-        self.vinfo = ttk.Label(self.sbody, text="No video selected", style="Muted.TLabel", wraplength=self.px(330))
+        self.vinfo = ttk.Label(self.sbody, text="No video", style="Muted.TLabel", wraplength=self.px(290))
         self.vinfo.pack(anchor="w", pady=(6, 0))
 
-        # TRIM / SPEED / JOIN
-        self.section("TRIM  \u00b7  SPEED  \u00b7  CLIPS")
+        # TRIM / SPEED
+        self.section("TRIM  \u00b7  SPEED")
         g = ttk.Frame(self.sbody, style="Panel.TFrame"); g.pack(fill="x")
         g.columnconfigure(1, weight=1); g.columnconfigure(3, weight=1)
         ttk.Label(g, text="Trim  start", style="Panel.TLabel").grid(row=0, column=0, sticky="w", pady=3, padx=(0, 8))
@@ -147,28 +170,21 @@ class App(tk.Tk):
         ttk.Label(g, text="Speed", style="Panel.TLabel").grid(row=1, column=0, sticky="w", pady=3, padx=(0, 8))
         ttk.Combobox(g, textvariable=self.speed, values=SPEEDS, width=8).grid(row=1, column=1, columnspan=3,
                                                                              sticky="ew", pady=3)
-        row = ttk.Frame(self.sbody, style="Panel.TFrame"); row.pack(fill="x", pady=(6, 0))
-        ttk.Button(row, text="+ Add clips\u2026", command=self.add_clips).pack(side="left", fill="x", expand=True)
-        for txt, cmd in (("\u25c0", lambda: self.move_clip(-1)), ("\u25b6", lambda: self.move_clip(1)),
-                         ("\u2715", self.remove_clip)):
-            ttk.Button(row, text=txt, style="Chip.TButton", width=3, command=cmd).pack(side="left", padx=(6, 0))
-        ttk.Label(self.sbody, text="Clips play left to right in the Clips lane (drag to reorder). "
-                                   "Originals are never changed.", style="Muted.TLabel",
-                  wraplength=self.px(330)).pack(anchor="w", pady=(6, 0))
-        self.edit_info = ttk.Label(self.sbody, text="", style="Muted.TLabel", wraplength=self.px(330))
+        self.edit_info = ttk.Label(self.sbody, text="", style="Muted.TLabel", wraplength=self.px(290))
         self.edit_info.pack(anchor="w", pady=(6, 0))
 
         # SPLIT
         self.section("SPLIT EVERY")
         row = ttk.Frame(self.sbody, style="Panel.TFrame"); row.pack(fill="x")
-        ttk.Entry(row, textvariable=self.minutes, width=6, font=("Segoe UI", 12)).pack(side="left")
+        ttk.Entry(row, textvariable=self.minutes, width=6, font=(FONT, 12)).pack(side="left")
         ttk.Label(row, text="min", style="Panel.TLabel").pack(side="left", padx=(6, 10))
         for m in (1, 3, 5, 10):
             ttk.Button(row, text=str(m), style="Chip.TButton", width=3,
                        command=lambda m=m: self.minutes.set(str(m))).pack(side="left", padx=2)
 
         # EXPORT
-        self.section("EXPORT QUALITY")
+        self.sbody = self.cut_drawer.add_page("export", "Export")
+        self.section("QUALITY")
         ttk.Combobox(self.sbody, textvariable=self.quality, values=list(QUALITY_PRESETS),
                      state="readonly").pack(fill="x")
         ttk.Radiobutton(self.sbody, text="Accurate  (re-encode, exact cuts)", value="accurate",
@@ -178,15 +194,19 @@ class App(tk.Tk):
         self.gpu_chk = ttk.Checkbutton(self.sbody, text="GPU boost (checking…)", variable=self.use_gpu,
                                        style="Panel.TCheckbutton", state="disabled")
         self.gpu_chk.pack(anchor="w", pady=(10, 0))
+        self.section("DESIGN")
+        ttk.Button(self.sbody, text="🎨  Add Design", command=self.add_design).pack(fill="x")
 
         # SUBTITLES
-        self.section("SUBTITLES (OPTIONAL)")
+        self.sbody = self.cut_drawer.add_page("subs", "Subtitles")
+        self.section("FILE")
         row = ttk.Frame(self.sbody, style="Panel.TFrame"); row.pack(fill="x")
         ttk.Button(row, text="Choose .srt…", command=self.choose_sub).pack(side="left", fill="x", expand=True)
         ttk.Button(row, text="✕", style="Chip.TButton", width=3, command=self.clear_sub).pack(side="left", padx=(6, 0))
-        self.sinfo = ttk.Label(self.sbody, text="No subtitle file", style="Muted.TLabel", wraplength=self.px(330))
+        self.sinfo = ttk.Label(self.sbody, text="No subtitle file", style="Muted.TLabel", wraplength=self.px(290))
         self.sinfo.pack(anchor="w", pady=(6, 6))
         # timing fix: delay (offset) + fps drift (rate)
+        self.section("TIMING")
         tg = ttk.Frame(self.sbody, style="Panel.TFrame"); tg.pack(fill="x", pady=(0, 2))
         tg.columnconfigure(1, weight=1)
         ttk.Label(tg, text="Delay (sec)", style="Panel.TLabel").grid(row=0, column=0, sticky="w", pady=3, padx=(0, 10))
@@ -198,10 +218,9 @@ class App(tk.Tk):
                        command=lambda d=d: self._nudge_delay(d)).pack(side="left", padx=(4, 0))
         ttk.Label(tg, text="Speed / FPS", style="Panel.TLabel").grid(row=1, column=0, sticky="w", pady=3, padx=(0, 10))
         ttk.Combobox(tg, textvariable=self.sub_sync, values=list(SYNC_PRESETS)).grid(row=1, column=1, sticky="ew", pady=3)
-        self.sync_info = ttk.Label(self.sbody, text="+ delay = later, − = earlier.  Speed: pick a preset or type "
-                                                    "a multiplier (e.g. 1.001).", style="Muted.TLabel",
-                                   wraplength=self.px(330))
-        self.sync_info.pack(anchor="w", pady=(2, 8))
+        self.sync_info = ttk.Label(self.sbody, text="", style="Muted.TLabel", wraplength=self.px(290))
+        self.sync_info.pack(anchor="w", pady=(2, 0))
+        self.section("OUTPUT")
         ttk.Radiobutton(self.sbody, text="Burn into video", value="burn", variable=self.sub_mode,
                         style="Panel.TRadiobutton").pack(anchor="w")
         ttk.Radiobutton(self.sbody, text="Separate .srt per part", value="srt", variable=self.sub_mode,
@@ -210,41 +229,30 @@ class App(tk.Tk):
         ttk.Combobox(row, textvariable=self.sub_font, values=SUBTITLE_FONTS, width=14).pack(side="left")
         ttk.Label(row, text="Size", style="Panel.TLabel").pack(side="left", padx=(12, 6))
         ttk.Spinbox(row, from_=10, to=40, textvariable=self.sub_size, width=4).pack(side="left")
-        ttk.Label(self.sbody, text="Sinhala: Nirmala UI / Iskoola Pota, .srt saved as UTF-8",
-                  style="Muted.TLabel", wraplength=self.px(330)).pack(anchor="w", pady=(6, 0))
 
         # SAVE TO
         self.section("SAVE TO")
-        self.outlabel = ttk.Label(self.sbody, text=self.out_root, style="Panel.TLabel", wraplength=self.px(330))
+        self.outlabel = ttk.Label(self.sbody, text=self.out_root, style="Muted.TLabel", wraplength=self.px(290))
         self.outlabel.pack(anchor="w")
         ttk.Button(self.sbody, text="Change folder…", command=self.choose_output).pack(fill="x", pady=(8, 0))
-        ttk.Label(self.sbody, text="A new folder (filmname_parts) is made inside. Original film is never touched.",
-                  style="Muted.TLabel", wraplength=self.px(330)).pack(anchor="w", pady=(6, 20))
 
     def section(self, text):
-        ttk.Label(self.sbody, text=text, style="Section.TLabel").pack(anchor="w", pady=(16, 8))
+        first = not self.sbody.winfo_children()
+        ttk.Label(self.sbody, text=text, style="Section.TLabel").pack(anchor="w", pady=(6 if first else 22, 8))
 
     # ---- right: timeline + parts ----
     def _workspace(self, parent):
-        ws = ttk.Frame(parent, padding=(22, 16)); ws.pack(side="left", fill="both", expand=True)
+        ws = ttk.Frame(parent, padding=(26, 20)); ws.pack(side="left", fill="both", expand=True)
 
         head = ttk.Frame(ws); head.pack(fill="x")
         ttk.Label(head, text="Timeline", style="Head.TLabel").pack(side="left")
         self.summary = tk.StringVar(value="Choose a video to start")
         ttk.Label(head, textvariable=self.summary, style="Info.TLabel").pack(side="right")
 
-        self.cliplane = tk.Canvas(ws, height=34, bg=PANEL, highlightthickness=0, cursor="hand2")
-        self.cliplane.pack(fill="x", pady=(10, 0))
-        self.cliplane.bind("<Configure>", lambda e: self.draw_clips())
-        self.cliplane.bind("<Button-1>", self._clip_down)
-        self.cliplane.bind("<B1-Motion>", self._clip_move)
-        self.cliplane.bind("<ButtonRelease-1>", self._clip_up)
         self.timeline = tk.Canvas(ws, height=70, bg=PANEL, highlightthickness=0, cursor="hand2")
-        self.timeline.pack(fill="x", pady=(2, 4))
+        self.timeline.pack(fill="x", pady=(12, 4))
         self.timeline.bind("<Configure>", lambda e: self.draw())
         self.timeline.bind("<Button-1>", self._timeline_click)
-        ttk.Label(ws, text="Click a block (or a row below) to include / skip that part.",
-                  style="Info.TLabel").pack(anchor="w")
 
         bar = ttk.Frame(ws); bar.pack(fill="x", pady=(14, 8))
         ttk.Label(bar, text="Parts", style="Head.TLabel").pack(side="left")
@@ -254,9 +262,10 @@ class App(tk.Tk):
         ttk.Button(bar, text="Apply", style="Chip.TButton", command=self.apply_range).pack(side="right", padx=(0, 14))
         e = ttk.Entry(bar, textvariable=self.range_var, width=16); e.pack(side="right", padx=6)
         e.bind("<Return>", lambda ev: self.apply_range())
-        ttk.Label(bar, text="Pick parts (e.g. 1-3,5,8):", style="Info.TLabel").pack(side="right", padx=(0, 4))
+        ttk.Label(bar, text="Range", style="Info.TLabel").pack(side="right", padx=(0, 4))
 
         tf = ttk.Frame(ws); tf.pack(fill="both", expand=True)
+        ws_ret = ws
         cols = (("sel", "Cut", 70), ("part", "Part", 110), ("start", "Start", 130), ("end", "End", 130),
                 ("len", "Length", 110), ("subs", "Subtitle lines", 130))
         self.tree = ttk.Treeview(tf, columns=[c[0] for c in cols], show="headings", selectmode="none")
@@ -268,11 +277,13 @@ class App(tk.Tk):
         self.tree.configure(yscrollcommand=sb.set)
         self.tree.pack(side="left", fill="both", expand=True); sb.pack(side="right", fill="y")
         self.tree.bind("<Button-1>", self._tree_click)
+        return ws_ret
 
     # ---- bottom bar ----
     def _bottom(self):
         # one compact row: status | progress (fills the middle) | buttons
-        foot = ttk.Frame(self, style="Panel.TFrame", padding=(18, 8)); foot.pack(side="bottom", fill="x")
+        foot = ttk.Frame(self, style="Panel.TFrame", padding=(18, 10)); foot.pack(side="bottom", fill="x")
+        tk.Frame(self, bg=BORDER, height=1).pack(side="bottom", fill="x")             # hairline above the footer
         row = ttk.Frame(foot, style="Panel.TFrame"); row.pack(fill="x")
         self.status = tk.StringVar(value="Ready.")
         ttk.Label(row, textvariable=self.status, style="Status.TLabel", width=44).pack(side="left")
@@ -281,17 +292,15 @@ class App(tk.Tk):
         # Design tab: Save / Save Copy (shown instead of CUT, see show_tab)
         self.btn_save = ttk.Button(row, text="💾  Save", style="Accent.TButton", command=lambda: self.save_clip(False))
         self.btn_savecopy = ttk.Button(row, text="Save Copy…", command=lambda: self.save_clip(True))
+        self.btn_saveall = ttk.Button(row, text="Save All Parts", command=self.save_all_parts)
+        # Cut tab: cut + design every ticked part in one go (shown next to CUT, see show_tab)
+        self.btn_cutsave = ttk.Button(row, text="🎨  Cut & Save", command=self.cut_and_save)
         self.btn_cancel = ttk.Button(row, text="Cancel", command=self.cancel_job, state="disabled")
         self.btn_cancel.pack(side="right", padx=8)
         self.btn_open = ttk.Button(row, text="Open folder", command=self.open_folder, state="disabled")
         self.btn_open.pack(side="right")
         self.progress = ttk.Progressbar(row, mode="determinate", maximum=100)
         self.progress.pack(side="left", fill="x", expand=True, padx=(10, 16))
-
-    def _wheel(self, e):
-        if not str(e.widget).startswith(str(self.side)) or isinstance(e.widget, ttk.Combobox):
-            return
-        self.sc.yview_scroll((-1 if (e.num == 4 or e.delta > 0) else 1) * 2, "units")
 
     # ================= actions =================
     def px(self, n):
@@ -310,10 +319,10 @@ class App(tk.Tk):
         self.gpu = gpu
         if gpu:
             self.gpu_chk.config(text=f"GPU boost  ({gpu[0]} detected)", state="normal")
-            self.badge.config(text=f"⚡ {gpu[0]} GPU ready")
+            self.rail.badge.config(text=f"\u26a1 {gpu[0]}\nGPU")
         else:
             self.gpu_chk.config(text="GPU boost  (not available)")
-            self.badge.config(text="CPU mode")
+            self.rail.badge.config(text="CPU")
             self.use_gpu.set(False)
 
     def choose_video(self):
@@ -330,12 +339,6 @@ class App(tk.Tk):
         except Exception as e:
             messagebox.showerror("Cannot read video", str(e)); return
         self.video, self.main_info = p, info
-        main = MediaItem(p, info.duration, info.has_audio, main=True)
-        k = next((k for k, it in enumerate(self.media) if it.main), None)
-        if k is None:
-            self.media.insert(0, main)
-        else:
-            self.media[k] = main                                   # new film keeps the joined clips around it
         self.vinfo.config(text=f"{Path(p).name}\n{fmt(info.duration)}  •  {info.width}×{info.height}")
         self.layout = None
         self._loading_edit = True
@@ -345,67 +348,21 @@ class App(tk.Tk):
         self.status.set("Video loaded.")
         self.refresh_parts()
 
-    # ---- trim / speed / clips -> timeline.Layout (parts are in its output time) ----
-    def add_clips(self):
-        """Add one or more clips; they go after the selected clip (or at the end)."""
-        if not self.ffprobe:
-            return self.warn_ffmpeg()
-        if not self.main_info:
-            messagebox.showinfo("Add clips", "Choose the film first, then add clips to join to it."); return
-        paths = filedialog.askopenfilenames(title="Clips to join (intro / outro / more parts)",
-            filetypes=[("Video files", "*.mp4 *.mov *.mkv *.avi *.webm *.m4v"), ("All files", "*.*")])
-        pos = (self.clip_sel + 1) if self.clip_sel is not None else len(self.media)
-        for p in paths:
-            try:
-                info = probe(self.ffprobe, p)
-            except Exception as e:
-                messagebox.showerror("Cannot read video", f"{Path(p).name}\n\n{e}"); continue
-            if info.duration <= 0.1:
-                messagebox.showinfo("Add clips", f"{Path(p).name} is too short to join."); continue
-            self.media.insert(pos, MediaItem(p, info.duration, info.has_audio))
-            self.clip_sel, pos = pos, pos + 1
-        if paths:
-            self._edit_changed()
-
-    def remove_clip(self):
-        k = self.clip_sel
-        if k is None or not (0 <= k < len(self.media)):
-            messagebox.showinfo("Remove clip", "Click a clip in the Clips lane first."); return
-        if self.media[k].main:
-            messagebox.showinfo("Remove clip", "That is the main film - choose another video instead."); return
-        self.media.pop(k)
-        self.clip_sel = None
-        self._edit_changed()
-
-    def move_clip(self, delta):
-        k = self.clip_sel
-        if k is None or not (0 <= k + delta < len(self.media)):
-            return
-        self.media = move_item(self.media, k, k + delta)
-        self.clip_sel = k + delta
-        self._edit_changed()
-
-    def reset_edit(self):
-        self._loading_edit = True
-        self.trim_start.set(""); self.trim_end.set(""); self.speed.set("1.0x")
-        self.media, self.clip_sel = [], None
-        self.design.video_start = self.design.video_end = 0.0     # the Video track window is baked in too
-        self._loading_edit = False
-
+    # ---- trim / speed -> timeline.Layout (parts are in its output time) ----
     def rebuild_layout(self):
-        """Read the trim / speed / join controls into self.layout and self.duration. Returns an error text or None."""
+        """Read the trim / speed controls into self.layout and self.duration. Returns an error text or None."""
         i = self.main_info
         if not i:
             self.layout, self.duration = None, 0.0
-            self.edit_info.config(text="Optional: cut away the start / end, speed up, add an intro or outro.",
-                                  foreground="")
+            self.edit_info.config(text="", foreground="")
             return None
         try:
             a, b = parse_time(self.trim_start.get()), parse_time(self.trim_end.get())
             spd = parse_speed(self.speed.get())
-            lay = make_sequence(self.media, trim_start=a, trim_end=b, speed=spd, size=(i.width, i.height), fps=i.fps)
+            film = [MediaItem(self.video, i.duration, i.has_audio, main=True)]       # the Cut tab edits ONE film
+            lay = make_sequence(film, trim_start=a, trim_end=b, speed=spd, size=(i.width, i.height), fps=i.fps)
         except ValueError as e:
-            self.edit_info.config(text="\u26a0 " + str(e), foreground="#f59e0b")
+            self.edit_info.config(text="\u26a0 " + str(e), foreground=WARNING)
             if self.layout is None:                                   # keep something usable
                 self.layout = make_sequence([MediaItem(self.video, i.duration, i.has_audio, main=True)],
                                             size=(i.width, i.height), fps=i.fps)
@@ -416,8 +373,6 @@ class App(tk.Tk):
         bits = [f"film {fmt(main.start)}\u2013{fmt(main.end)}"]
         if spd != 1.0:
             bits.append(f"{spd:g}x speed")
-        if len(self.media) > 1:
-            bits.append(f"{len(self.media)} clips joined")
         self.edit_info.config(text=f"Result {fmt(lay.duration)}  \u00b7  " + "  \u00b7  ".join(bits), foreground="")
         return None
 
@@ -427,76 +382,6 @@ class App(tk.Tk):
         self.rebuild_layout()
         if self.main_info:
             self.refresh_parts()
-        self.draw_clips()
-
-    # ---- Clips lane (above the parts timeline): click = select, drag = reorder ----
-    def _clip_blocks(self):
-        """[(index, x0, x1)] of the clip blocks in the lane (output-time widths, so speed / trim show)."""
-        lay, w = self.layout, max(1, self.cliplane.winfo_width())
-        if lay is None or not self.duration or len(lay.clips) != len(self.media):
-            return []
-        return [(k, w * o0 / self.duration, w * o1 / self.duration) for k, (_, o0, o1) in enumerate(lay.spans())]
-
-    def _clip_at(self, x):
-        for k, x0, x1 in self._clip_blocks():
-            if x0 <= x <= x1:
-                return k
-        return None
-
-    def _drop_index(self, x, src):
-        """Where the dragged clip lands: number of other clips whose centre is left of x."""
-        return sum(1 for k, x0, x1 in self._clip_blocks() if k != src and (x0 + x1) / 2 < x)
-
-    def draw_clips(self):
-        c = self.cliplane; c.delete("all")
-        blocks = self._clip_blocks()
-        if not blocks:
-            c.create_text(8, 17, anchor="w", text="Clips  \u00b7  choose a video, then + Add clips\u2026 to join more",
-                          fill=MUTED, font=("Segoe UI", 9))
-            return
-        h = c.winfo_height()
-        for k, x0, x1 in blocks:
-            it = self.media[k]
-            sel = k == self.clip_sel
-            c.create_rectangle(x0 + 1, 3, x1 - 1, h - 3, fill="#3a4a5c" if it.main else "#1f7a8c",
-                               outline="white" if sel else PANEL2, width=2 if sel else 1)
-            label = ("\u25b6 " if it.main else "") + Path(it.path).name
-            room = int((x1 - x0 - 10) / 7)                            # ~7px per character at 9pt
-            if room >= 3:
-                c.create_text(x0 + 6, h / 2, anchor="w", fill="white", font=("Segoe UI", 9),
-                              text=label if len(label) <= room else label[:max(1, room - 1)] + "\u2026")
-        d = self._clip_drag
-        if d and d.get("moved"):
-            dst = self._drop_index(d["x"], d["src"])
-            others = [b for b in blocks if b[0] != d["src"]]
-            x = others[dst - 1][2] if dst > 0 and others else (others[0][1] if others else 0)
-            c.create_line(x, 0, x, h, fill="#ff4d5e", width=3)
-
-    def _clip_down(self, e):
-        k = self._clip_at(e.x)
-        self.clip_sel = k
-        self._clip_drag = dict(src=k, x=e.x, x0=e.x, moved=False) if k is not None else None
-        self.draw_clips()
-
-    def _clip_move(self, e):
-        d = self._clip_drag
-        if not d:
-            return
-        d["x"] = e.x
-        if abs(e.x - d["x0"]) > 6:
-            d["moved"] = True
-        self.draw_clips()
-
-    def _clip_up(self, e):
-        d, self._clip_drag = self._clip_drag, None
-        if d and d["moved"] and len(self.media) > 1:
-            dst = self._drop_index(e.x, d["src"])
-            if dst != d["src"]:
-                self.media = move_item(self.media, d["src"], dst)
-                self.clip_sel = dst
-                self._edit_changed()
-                return
-        self.draw_clips()
 
     def choose_sub(self):
         p = filedialog.askopenfilename(filetypes=[("Subtitles", "*.srt"), ("All files", "*.*")])
@@ -552,11 +437,10 @@ class App(tk.Tk):
         try:
             offset, rate = self.sub_timing()
         except ValueError as e:
-            self.sync_info.config(text="⚠ " + str(e), foreground="#f59e0b"); return
+            self.sync_info.config(text="⚠ " + str(e), foreground=WARNING); return
         self.sync_info.config(foreground="")
         if not self.cues:
-            self.sync_info.config(text="+ delay = later, − = earlier.  Speed: pick a preset or type a "
-                                       "multiplier (e.g. 1.001).")
+            self.sync_info.config(text="")
         else:
             c = self.cues[0]
             new_s, new_e = c.start * rate + offset, c.end * rate + offset
@@ -610,6 +494,8 @@ class App(tk.Tk):
             self.summary.set(f"{n} of {len(self.parts)} parts selected  •  film {fmt(self.duration)}")
         if not self.running:
             self.btn_start.config(text=f"✂  CUT {n} PART{'S' if n != 1 else ''}" if n else "✂  CUT")
+        if hasattr(self, "design_view"):
+            self.design_view.sync_film_ticks()
         self.draw()
 
     def toggle(self, i):
@@ -658,10 +544,9 @@ class App(tk.Tk):
                 self.toggle(i); return
 
     def draw(self):
-        self.draw_clips()
         c = self.timeline; c.delete("all")
         if not self.parts or not self.duration:
-            c.create_text(c.winfo_width() / 2, 35, text="Timeline appears here", fill=MUTED, font=("Segoe UI", 10))
+            c.create_text(c.winfo_width() / 2, 35, text="No video", fill=MUTED, font=(FONT, 10))
             return
         w, h = c.winfo_width(), c.winfo_height()
         for i, (a, b) in enumerate(self.parts):
@@ -670,10 +555,15 @@ class App(tk.Tk):
             c.create_rectangle(x0, 10, x1, h - 10, fill=ACCENT if on else DIM, outline="")
             if x1 - x0 > 22:
                 c.create_text((x0 + x1) / 2, h / 2, text=str(i + 1), fill="white" if on else MUTED,
-                              font=("Segoe UI", 10, "bold"))
+                              font=(FONT, 10, "bold"))
 
     # ================= export =================
-    def start(self):
+    def cut_and_save(self):
+        """Cut & Save: cut every ticked part from the film (subtitles as set) AND draw the active design on it,
+        each part with its own Part 1 / Part 2 ... - one pipeline, nothing to upload. Originals are only read."""
+        self.start(with_design=True)
+
+    def start(self, with_design=False):
         if self.running:
             return
         if not self.ffmpeg:
@@ -688,22 +578,27 @@ class App(tk.Tk):
             sub_offset, sub_rate = self.sub_timing()
         except ValueError as e:
             messagebox.showinfo("Subtitle timing", str(e)); return
+        if with_design:
+            shown = self.design_view.label_index() if self.design_view.mode() == "film" else 0
+            if normalize_part_labels(self.design, shown, len(self.parts)):   # preview shows the same numbering
+                self.design_view.reload_layers()
+            self.mode.set("accurate")                     # the design always needs re-encoding
         if sub_mode == "burn" and self.mode.get() == "fast":
             messagebox.showinfo("Switched to Accurate",
                 "Burning subtitles into the video needs re-encoding, so 'Accurate' mode will be used.")
             self.mode.set("accurate")
-        design = self.design if self.design.enabled else None
+        design = self.design if (self.design.enabled and not with_design) else None
         if design and self.mode.get() == "fast":
             messagebox.showinfo("Switched to Accurate",
                 "The design (image / text) needs re-encoding, so 'Accurate' mode will be used.")
             self.mode.set("accurate")
         if self.layout and not self.layout.simple and self.mode.get() == "fast":
             messagebox.showinfo("Switched to Accurate",
-                "Changing the speed or joining a clip needs re-encoding, so 'Accurate' mode will be used.")
+                "Changing the speed needs re-encoding, so 'Accurate' mode will be used.")
             self.mode.set("accurate")
         err = self.rebuild_layout()
         if err:
-            messagebox.showinfo("Trim / speed / join", err); return
+            messagebox.showinfo("Trim / speed", err); return
         try:
             size = int(self.sub_size.get())
         except Exception:
@@ -720,8 +615,12 @@ class App(tk.Tk):
             cues=self.cues, sub_mode=sub_mode, sub_font=self.sub_font.get() or "Nirmala UI", sub_size=size,
             sub_offset=sub_offset, sub_rate=sub_rate, selected=sorted(self.selected), design=design,
             layout=self.layout)
+        if with_design:
+            opts = cut_and_save_options(opts, self.design, shown)
 
         self.last_folder = folder
+        self._cutting = exported_parts(opts)          # PartClip per part, ready for Add Design when it is done
+        self._designed = bool(opts.design)           # parts already carry a design -> no "open in Design?" prompt
         self._set_busy(True)
         threading.Thread(target=self._worker, args=(opts,), daemon=True).start()
 
@@ -733,24 +632,33 @@ class App(tk.Tk):
             self.progress.config(value=0)
             self.btn_start.config(state="disabled", text="Working…")
             self.btn_save.config(state="disabled", text="Saving…"); self.btn_savecopy.config(state="disabled")
+            self.btn_saveall.config(state="disabled"); self.btn_cutsave.config(state="disabled")
             self.btn_cancel.config(state="normal"); self.btn_open.config(state="disabled")
         else:
             self.btn_start.config(state="normal")
             self.btn_save.config(state="normal", text="💾  Save"); self.btn_savecopy.config(state="normal")
+            self.btn_saveall.config(state="normal"); self.btn_cutsave.config(state="normal")
             self.btn_cancel.config(state="disabled"); self.btn_open.config(state="normal")
 
     def cancel_job(self):
         self.ctl.cancel()
 
-    # ---- Design tab: Save / Save Copy (one edited clip) ----
+    # ---- Design tab: Save / Save Copy (one edited clip, never over the original) ----
     def _clip_options(self):
-        """JobOptions for the clip shown in the Design tab, or None (after telling the user why)."""
+        """(JobOptions, part_index, source_path) for the clip shown in the Design tab, or None (after telling
+        the user why). Clips placed on the Design timeline are exported as ONE video in their timeline order
+        (whole clips, without the Cut tab trim / speed / subtitles)."""
         if self.running:
             return None
         if not self.ffmpeg:
             self.warn_ffmpeg(); return None
-        if not self.video or not self.parts:
-            messagebox.showinfo("Nothing to save", "Choose a video (or a cut clip) in the Cut tab first."); return None
+        dv = self.design_view
+        lay = dv.seq_layout()
+        pc = dv.active_part()
+        if not lay and not pc and (not self.video or not self.parts):
+            messagebox.showinfo("Nothing to save", "Place clips on the Design timeline, or choose a video in the "
+                                                   "Cut tab."
+                                ); return None
         try:
             size = int(self.sub_size.get())
         except Exception:
@@ -759,64 +667,142 @@ class App(tk.Tk):
             sub_offset, sub_rate = self.sub_timing()
         except ValueError as e:
             messagebox.showinfo("Subtitle timing", str(e)); return None
-        return JobOptions(
-            ffmpeg=self.ffmpeg, video=self.video, parts=list(self.parts), folder=os.path.dirname(self.video),
+        opts = JobOptions(
+            ffmpeg=self.ffmpeg, video=self.video, parts=list(self.parts), folder=os.path.dirname(self.video or "."),
             mode="accurate",                              # the design always needs re-encoding
             quality=QUALITY_PRESETS[self.quality.get()],
             encoder=self.gpu[1] if (self.gpu and self.use_gpu.get()) else None,
             cues=self.cues, sub_mode=self.sub_mode.get() if self.cues else "none",
             sub_font=self.sub_font.get() or "Nirmala UI", sub_size=size,
-            sub_offset=sub_offset, sub_rate=sub_rate, design=self.design, layout=self.layout)
+            sub_offset=sub_offset, sub_rate=sub_rate, design=copy.deepcopy(self.design), layout=self.layout)
+        if lay:
+            first = lay.clips[0].path
+            opts = replace(opts, video=first, parts=[(0.0, lay.duration)], folder=os.path.dirname(first),
+                           layout=lay, cues=None, sub_mode="none", part_label=0, part_total=1)
+            return opts, 0, first
+        if pc:                                            # a cut part: its own {part} / {total} + its .srt
+            opts = design_batch_jobs(opts, [pc], os.path.dirname(pc.path))[0][0]
+            return opts, 0, pc.path
+        return opts, min(max(0, dv._idx()), len(self.parts) - 1), self.video
 
-    def save_clip(self, copy):
-        opts = self._clip_options()
-        if not opts:
+    # ---- Cut -> Design: Add Design + Save All Parts ----
+    def add_design(self):
+        """Cut tab -> Design, never a premature upload prompt:
+        - film loaded, its parts not cut yet: design the film's own parts in the Design tab, then Cut & Save;
+        - this film was just cut (plain parts): load those part files (real part numbers, in order);
+        - no film at all: pick part files (Part_01.mp4 ...) by hand."""
+        dv = self.design_view
+        cut = [c for c in getattr(self, "last_cut_parts", []) if os.path.isfile(c.path)]
+        if cut and getattr(self, "last_cut_video", "") != self.video:
+            cut = []
+        if self.video and self.parts and not cut:
+            if normalize_part_labels(self.design, 0, len(self.parts)):   # typed "Part 1" -> numbered per part
+                dv.reload_layers()
+            dv.show_film_parts()
+            self.open_tool("design")
+            self.status.set(f"{len(self.parts)} film parts in Design  ·  then Cut & Save")
             return
-        idx = min(max(0, self.design_view._idx()), len(self.parts) - 1)
-        src = Path(self.video)
-        single = len(self.parts) == 1
-        default = edited_name(self.video, idx, len(self.parts))
-        overwrite = False
-        if copy:
+        if not cut:
+            self.open_tool("clips")
+            dv.add_clips()
+            return
+        n = dv.load_parts(cut)
+        self.open_tool("design")
+        self.status.set(f"{n} part{'s' if n != 1 else ''} loaded in Design.")
+
+    def save_all_parts(self):
+        """Export every ticked part with the active design (each with its own {part} / {total}) into a new
+        'Design' folder next to the parts. Originals are only read."""
+        if self.running:
+            return
+        if not self.ffmpeg:
+            return self.warn_ffmpeg()
+        if self.design_view.mode() == "film" and self.parts:        # film parts not cut yet -> Cut & Save
+            return self.cut_and_save()
+        parts = self.design_view.batch_selection()
+        if not parts:
+            messagebox.showinfo("Save All Parts", "Load cut parts first (Export → Add Design) and tick the parts "
+                                                  "to export."); return
+        try:
+            size = int(self.sub_size.get())
+        except Exception:
+            size = DEFAULT_SUB_SIZE
+        try:
+            folder = unique_folder(os.path.dirname(parts[0].path), "Design")
+        except Exception as e:
+            messagebox.showerror("Folder error", str(e)); return
+        base = JobOptions(
+            ffmpeg=self.ffmpeg, video=parts[0].path, parts=[(0.0, parts[0].duration)], folder=folder,
+            quality=QUALITY_PRESETS[self.quality.get()],
+            encoder=self.gpu[1] if (self.gpu and self.use_gpu.get()) else None,
+            sub_font=self.sub_font.get() or "Nirmala UI", sub_size=size, design=copy.deepcopy(self.design))
+        jobs = design_batch_jobs(base, parts, folder)
+        self.last_folder = folder
+        self._set_busy(True)
+        self.status.set(f"Designing {len(jobs)} parts…")
+        threading.Thread(target=self._batch_worker, args=(jobs,), daemon=True).start()
+
+    def _batch_worker(self, jobs):
+        result, error = None, None
+        try:
+            result = run_design_batch(
+                jobs, self.ctl,
+                lambda pct, txt: self.after(0, lambda: (self.progress.config(value=pct), self.status.set(txt))),
+                lambda txt: self.after(0, lambda: self.status.set(txt)))
+        except Exception as ex:
+            error = str(ex)
+        self.after(0, lambda: self._batch_finish(len(jobs), result, error))
+
+    def _batch_finish(self, total, result, error):
+        self._set_busy(False)
+        self.sync()
+        if error:
+            self.status.set("Stopped — error.")
+            messagebox.showerror("Save All Parts", error[-1800:])
+        elif result == "cancelled":
+            self.status.set("Cancelled — finished parts are kept, originals untouched.")
+        else:
+            self.progress.config(value=100)
+            self.status.set(f"Done — {total} designed part{'s' if total != 1 else ''} saved.")
+            messagebox.showinfo("Saved", f"{total} designed part{'s' if total != 1 else ''} saved in:\n"
+                                         f"{self.last_folder}")
+
+    def save_clip(self, save_copy):
+        r = self._clip_options()
+        if not r:
+            return
+        opts, idx, source = r
+        src = Path(source)
+        default = edited_name(source, idx, len(opts.parts))
+        if save_copy:
             out = filedialog.asksaveasfilename(
                 title="Save a copy of the edited clip", defaultextension=".mp4", initialdir=str(src.parent),
                 initialfile=default, filetypes=[("MP4 video", "*.mp4"), ("All files", "*.*")])
             if not out:
                 return
-            if same_file(out, self.video):
-                overwrite = True
-        elif single:
-            ans = messagebox.askyesnocancel(
-                "Save", f"Overwrite original file?\n\n{src}\n\nYes = replace it with the edited clip\n"
-                        f"No = save as {default} next to it")
-            if ans is None:
-                return
-            overwrite = bool(ans)
-            out = str(src) if overwrite else unique_path(str(src.parent / default))
+            if any(same_file(out, p) for p in source_paths(opts)):
+                messagebox.showinfo("Save Copy", "The original video is never replaced.\n"
+                                                 "Choose another file name."); return
         else:
-            # a film split into parts: never replace the whole film with one part
-            out = unique_path(str(src.parent / default))
-        if overwrite and not single:
-            messagebox.showinfo("Save", "This film is split into parts, so it cannot be replaced by one part.\n"
-                                        "Choose another file name."); return
+            out = unique_path(str(src.parent / default))  # <name>_edited.mp4 next to the original
         out = os.path.normpath(os.path.abspath(out))
         self.last_folder = os.path.dirname(out)
         self._set_busy(True)
-        self.status.set(f"Saving part {idx + 1}…" if not single else "Saving…")
-        threading.Thread(target=self._save_worker, args=(opts, idx, out, overwrite), daemon=True).start()
+        self.status.set(f"Saving {Path(out).name}…")
+        threading.Thread(target=self._save_worker, args=(opts, idx, out), daemon=True).start()
 
-    def _save_worker(self, opts, idx, out, overwrite):
+    def _save_worker(self, opts, idx, out):
         result, error = None, None
         try:
             result = export_single_clip(
                 opts, idx, out, self.ctl,
                 lambda pct, txt: self.after(0, lambda: (self.progress.config(value=pct), self.status.set(txt))),
-                lambda txt: self.after(0, lambda: self.status.set(txt)))
+                lambda txt: self.after(0, lambda: self.status.set(txt)), protect_source=True)
         except Exception as ex:
             error = str(ex)
-        self.after(0, lambda: self._save_finish(out, overwrite, result, error))
+        self.after(0, lambda: self._save_finish(out, result, error))
 
-    def _save_finish(self, out, overwrite, result, error):
+    def _save_finish(self, out, result, error):
         self._set_busy(False)
         self.sync()
         if error:
@@ -826,10 +812,6 @@ class App(tk.Tk):
             self.status.set("Cancelled — nothing was changed.")
         else:
             self.progress.config(value=100)
-            if overwrite:
-                self.reset_edit()                         # trim / speed / join are now baked into the file
-                self.load_video(out)                      # the clip changed: re-read its length / parts
-                self.design_view.on_show()
             self.status.set(f"Saved — {out}")
             messagebox.showinfo("Saved", f"Edited clip saved:\n{out}")
 
@@ -854,7 +836,15 @@ class App(tk.Tk):
         else:
             self.progress.config(value=100)
             self.status.set(f"Done — {total} part{'s' if total != 1 else ''} saved.")
-            messagebox.showinfo("Done", f"{total} part{'s' if total != 1 else ''} saved in:\n{self.last_folder}")
+            if getattr(self, "_designed", False):         # Cut & Save: the parts already carry the design
+                self.last_cut_parts = []
+                messagebox.showinfo("Done", f"{total} designed part{'s' if total != 1 else ''} saved in:\n"
+                                            f"{self.last_folder}")
+                return
+            self.last_cut_parts, self.last_cut_video = list(getattr(self, "_cutting", [])), self.video
+            if messagebox.askyesno("Done", f"{total} part{'s' if total != 1 else ''} saved in:\n{self.last_folder}"
+                                           f"\n\nOpen them in Design now?"):
+                self.add_design()
 
     def open_folder(self):
         if not self.last_folder:

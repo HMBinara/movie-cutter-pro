@@ -2,10 +2,15 @@
 
 APP_NAME = "Movie Cutter Pro"
 
-# Dark "video editor" palette
-BG, PANEL, PANEL2, BORDER = "#14141a", "#1d1d25", "#272732", "#343442"
-TEXT, MUTED = "#e8e8ef", "#8b8b9a"
-ACCENT, ACCENT_HOVER, DIM = "#6d5efc", "#8277ff", "#3a3a48"
+# Dark studio palette - the values live in frontend/style.css (design tokens), read without Tk
+from frontend.theme import TOKENS as _T
+
+BG, PANEL, PANEL2, PANEL3, BORDER = _T["bg"], _T["surface"], _T["surface-2"], _T["surface-3"], _T["border"]
+TEXT, MUTED, DIM = _T["text"], _T["muted"], _T["dim"]
+ACCENT, ACCENT_HOVER, ACCENT_SOFT, ACCENT_DISABLED = (_T["accent"], _T["accent-hover"], _T["accent-soft"],
+                                                      _T["accent-disabled"])
+WARNING = _T["warning"]
+FONT, MONO = _T["font"], _T["font-mono"]
 
 # height=None keeps the original size. crf: lower = better quality / bigger file.
 QUALITY_PRESETS = {

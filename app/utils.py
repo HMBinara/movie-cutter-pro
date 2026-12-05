@@ -1,5 +1,5 @@
 """Small helpers: finding ffmpeg, time formatting, output folders."""
-import os, sys, shutil, subprocess
+import os, re, sys, shutil, subprocess
 from pathlib import Path
 
 NOWIN = getattr(subprocess, "CREATE_NO_WINDOW", 0)  # hide black console windows on Windows
@@ -33,3 +33,9 @@ def unique_folder(root: str, name: str) -> str:
         n += 1
     folder.mkdir(parents=True)
     return str(folder)
+
+
+def natural_key(path: str):
+    """Sort key so Part_2.mp4 comes before Part_10.mp4 (file name only, case-insensitive)."""
+    name = os.path.basename(path).lower()
+    return [int(t) if t.isdigit() else t for t in re.split(r"(\d+)", name)]

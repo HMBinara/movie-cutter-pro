@@ -1,5 +1,6 @@
 import os, tempfile, unittest
 from app.splitter import make_parts
+from app.utils import natural_key
 from app.subtitles import (parse_srt, cut_cues, write_srt, adjust_cues, parse_rate, short_time, Cue,
                            SYNC_PRESETS, FPS_23976)
 
@@ -18,6 +19,10 @@ Second part
 
 
 class Core(unittest.TestCase):
+    def test_natural_key(self):
+        names = ["Part_10.mp4", "part_2.mp4", "Part_01.mp4", "intro.mp4"]
+        self.assertEqual(sorted(names, key=natural_key), ["intro.mp4", "Part_01.mp4", "part_2.mp4", "Part_10.mp4"])
+
     def test_parts(self):
         self.assertEqual(make_parts(660, 5), [(0, 300), (300, 600), (600, 660)])
         self.assertEqual(make_parts(601, 5), [(0, 300), (300, 601)])   # tiny leftover merged

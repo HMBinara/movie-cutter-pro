@@ -135,3 +135,69 @@ class Commands(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class DesignTimeline(unittest.TestCase):
+    """Design tab clip timeline: length from the placed clips, drag before / after, join + export."""
+
+    def items(self, *durs):
+        from app.timeline import MediaItem
+        return [MediaItem(f"Part_{k + 1:02d}.mp4", d) for k, d in enumerate(durs)]
+
+    def test_duration_is_sum_of_placed_clips(self):
+        from app.timeline import sequence_duration, sequence_spans
+        self.assertEqual(sequence_duration(self.items(300, 300)), 600)        # two 5:00 clips = 10:00
+        self.assertEqual(sequence_duration([]), 0)
+        self.assertEqual(sequence_spans(self.items(300, 120, 60)), [(0, 300), (300, 420), (420, 480)])
+
+    def test_drop_before_and_after(self):
+        from app.timeline import drop_index, drop_time
+        durs = [300, 300, 300]                         # Part 01 | Part 02 | Part 03
+        # drag Part 03 (src 2) to the start -> before Part 01
+        self.assertEqual(drop_index(durs, 10, src=2), 0)
+        self.assertEqual(move_item(["P1", "P2", "P3"], 2, 0), ["P3", "P1", "P2"])
+        # drag Part 01 (src 0) past the middle of Part 02 -> after Part 02
+        dst = drop_index(durs, 460, src=0)
+        self.assertEqual(dst, 1)
+        self.assertEqual(move_item(["P1", "P2", "P3"], 0, dst), ["P2", "P1", "P3"])
+        # ... to the very end -> after Part 03
+        self.assertEqual(move_item(["P1", "P2", "P3"], 0, drop_index(durs, 899, src=0)), ["P2", "P3", "P1"])
+        # dropping on itself changes nothing
+        self.assertEqual(drop_index(durs, 150, src=0), 0)
+        # a NEW clip from the list (src None) dropped before / between / after
+        self.assertEqual([drop_index(durs, t) for t in (5, 320, 899)], [0, 1, 3])
+        # insertion line positions (current order)
+        self.assertEqual(drop_time(durs, 0, src=2), 0)
+        self.assertEqual(drop_time(durs, 1, src=0), 600)          # after Part 02
+        self.assertEqual(drop_time(durs, 3), 900)
+
+    def test_insert_item(self):
+        from app.timeline import insert_item
+        self.assertEqual(insert_item(["a", "b"], "x", 0), ["x", "a", "b"])
+        self.assertEqual(insert_item(["a", "b"], "x", 1), ["a", "x", "b"])
+        self.assertEqual(insert_item(["a", "b"], "x", 99), ["a", "b", "x"])
+
+    def test_join_clips(self):
+        from app.timeline import MediaItem, join_clips
+        a = MediaItem("a.mp4", 300, width=640, height=360, fps=25)
+        b = MediaItem("b.mp4", 300, has_audio=False, width=1920, height=1080, fps=30)
+        lay = join_clips([b, a])
+        self.assertEqual(lay.duration, 600)
+        self.assertEqual([c.path for c in lay.clips], ["b.mp4", "a.mp4"])   # timeline order
+        self.assertEqual(lay.size, (1920, 1080))                            # biggest clip
+        self.assertEqual(lay.fps, 30)
+        self.assertFalse(lay.simple)
+        self.assertEqual(lay.source_at(310)[0].path, "a.mp4")
+        self.assertAlmostEqual(lay.source_at(310)[1], 10)
+        self.assertTrue(join_clips([a]).simple)                             # one clip = plain fast path
+        with self.assertRaises(ValueError):
+            join_clips([])
+
+    def test_reordered_timeline_export_command(self):
+        from app.timeline import MediaItem, join_clips
+        lay = join_clips([MediaItem("p2.mp4", 5, width=640, height=360), MediaItem("p1.mp4", 8, width=1280, height=720)])
+        prog = build_program(lay.segments(0, lay.duration), lay.speed, lay.size, lay.fps)
+        files = [prog.inputs[k + 1] for k, v in enumerate(prog.inputs) if v == "-i"]
+        self.assertEqual(files, ["p2.mp4", "p1.mp4"])
+        self.assertIn("scale=1280:720", prog.filter)
+        self.assertIn("concat=n=2", prog.filter)
