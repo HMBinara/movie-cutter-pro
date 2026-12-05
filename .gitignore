@@ -1,0 +1,63 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+*.egg-info/
+*.egg
+
+# Virtual environments
+.venv/
+venv/
+ENV/
+env/
+
+# Testing & coverage
+.pytest_cache/
+.coverage
+.coverage.*
+htmlcov/
+.tox/
+.nox/
+
+# PyInstaller / Windows build artifacts
+build/
+dist/
+*.spec
+
+# Bundled FFmpeg binaries (download/place locally, do not commit large binaries)
+ffmpeg.exe
+ffprobe.exe
+*.exe
+
+# App outputs, temp & test media files
+*_parts/
+out/
+src.mp4
+shot.png
+*.mp4
+*.mkv
+*.avi
+*.mov
+*.webm
+*.flv
+*.wmv
+
+# Logs & temporary files
+*.log
+*.tmp
+*.temp
+*.bak
+
+# IDE & editor files
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# OS files
+.DS_Store
+Thumbs.db
+desktop.ini
